@@ -1,3 +1,12 @@
-﻿// See https://aka.ms/new-console-template for more information
+﻿using hive.data;
+using hive.io;
 
-Console.WriteLine("Hello, World!");
+StringStream ss = new StringStream();
+ByteStream bs = new ByteStream(parentOutput: ss);
+ByteStream b0 = new ByteStream(bs);
+StringStream stringStream = new StringStream(parentOutput: b0);
+Console.WriteLine(bs.size);
+stringStream.write(new string("ALARIC!"));
+string data = ss.asLogString;
+Console.WriteLine(data);
+Console.WriteLine(bs.size);
