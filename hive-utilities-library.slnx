@@ -1,1 +1,4 @@
-<Solution />
+<Solution>
+  <Project Path="hive/hive.csproj" />
+  <Project Path="sandbox/sandbox.csproj" />
+</Solution>
