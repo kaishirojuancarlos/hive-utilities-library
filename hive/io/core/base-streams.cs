@@ -1,5 +1,7 @@
 ﻿namespace hive.io.core;
 
+using hive.execution;
+
 /// <summary>
 /// Defines the common lifecycle and default sizing values for streams.
 /// </summary>
@@ -25,23 +27,49 @@ public interface Stream: IDisposable, IAsyncDisposable
 	/// <summary>
 	/// Gets the default stream buffer size in bytes.
 	/// </summary>
-	public static readonly int defaultBufferSize = (1024 * 1024);
+	public const int defaultBufferSize = (1024 * 1024);
 	/// <summary>
 	/// Gets the capacity threshold at or below which stores may expand dynamically.
 	/// </summary>
-	public static readonly int dynamicExpansionThreshold = 1024;
+	public const int dynamicExpansionThreshold = 1024;
 	/// <summary>
 	/// Gets the minimum permitted buffer size.
 	/// </summary>
-	public static readonly int minimumBufferSize = 0;
+	public const int minimumBufferSize = 0;
 	/// <summary>
 	/// Gets the minimum permitted store size in bytes.
 	/// </summary>
-	public static readonly int minimumStoreSize = sizeof(byte);
+	public const int minimumStoreSize = sizeof(byte);
 	/// <summary>
 	/// Gets the default store capacity.
 	/// </summary>
-	public static readonly int defaultStoreSize = dynamicExpansionThreshold - 1;
+	public const int defaultStoreSize = dynamicExpansionThreshold - 1;
+}
+
+/// <summary>
+/// Defines a stream whose byte position can be inspected and changed.
+/// </summary>
+public interface SeekableStream: Stream
+{
+	/// <summary>
+	/// Gets or sets the current byte position. Duplex streams may expose independent directional positions.
+	/// </summary>
+	long position { get; set; }
+}
+
+/// <summary>
+/// Defines a seekable stream with independent input and output byte positions.
+/// </summary>
+public interface DirectionalSeekableStream: SeekableStream
+{
+	/// <summary>
+	/// Gets or sets the next byte position used by reads.
+	/// </summary>
+	long readPosition { get; set; }
+	/// <summary>
+	/// Gets or sets the next byte position used by writes.
+	/// </summary>
+	long writePosition { get; set; }
 }
 
 /// <summary>
@@ -108,17 +136,17 @@ public class HybridStream<OutputStreamType, InputStreamType>: OutputStream, Inpu
 	/// Gets whether the wrapped output stream is closed.
 	/// </summary>
 	public bool outputStreamIsClosed
-		=> outputStream.isClosed;
+		=> SequentialExecutions.execute(this, () => outputStream.isClosed);
 	/// <summary>
 	/// Gets whether the wrapped input stream is closed.
 	/// </summary>
 	public bool inputStreamIsClosed
-		=> inputStream.isClosed;
+		=> SequentialExecutions.execute(this, () => inputStream.isClosed);
 	/// <summary>
 	/// Gets whether both wrapped streams are closed.
 	/// </summary>
 	public bool isClosed
-		=> outputStreamIsClosed && inputStreamIsClosed;
+		=> SequentialExecutions.execute(this, () => outputStreamIsClosed && inputStreamIsClosed);
 
 	/// <summary>
 	/// Creates a facade over the specified output and input streams.
@@ -131,6 +159,7 @@ public class HybridStream<OutputStreamType, InputStreamType>: OutputStream, Inpu
 			?? throw new ArgumentNullException(nameof(outputStream));
 		this.inputStream = inputStream
 			?? throw new ArgumentNullException(nameof(inputStream));
+		SequentialExecutions.associateWith(this, outputStream, inputStream);
 	}
 
 	/// <summary>
@@ -141,18 +170,24 @@ public class HybridStream<OutputStreamType, InputStreamType>: OutputStream, Inpu
 	/// <param name="count">The number of bytes to write.</param>
 	public virtual void write(byte[] data, int offset, int count)
 	{
-		if(outputStreamIsClosed)
-			throw new ObjectDisposedException(GetType().Name);
-		outputStream.write(data, offset, count);
+		SequentialExecutions.execute(this, () =>
+		{
+			if(outputStreamIsClosed)
+				throw new ObjectDisposedException(GetType().Name);
+			outputStream.write(data, offset, count);
+		});
 	}
 	/// <summary>
 	/// Flushes the wrapped output stream.
 	/// </summary>
 	public virtual void flush()
 	{
-		if(outputStreamIsClosed)
-			throw new ObjectDisposedException(GetType().Name);
-		outputStream.flush();
+		SequentialExecutions.execute(this, () =>
+		{
+			if(outputStreamIsClosed)
+				throw new ObjectDisposedException(GetType().Name);
+			outputStream.flush();
+		});
 	}
 
 	/// <summary>
@@ -162,29 +197,35 @@ public class HybridStream<OutputStreamType, InputStreamType>: OutputStream, Inpu
 	/// <param name="offset">The zero-based index at which to place the first byte read.</param>
 	/// <param name="count">The maximum number of bytes to read.</param>
 	/// <returns>The number of bytes read, or a negative value when the stream has ended.</returns>
-	public int read(byte[] buffer, int offset, int count)
+	public virtual int read(byte[] buffer, int offset, int count)
 	{
-		if(inputStreamIsClosed)
-			throw new ObjectDisposedException(GetType().Name);
-		return inputStream.read(buffer, offset, count);
+		return SequentialExecutions.execute(this, () =>
+		{
+			if(inputStreamIsClosed)
+				throw new ObjectDisposedException(GetType().Name);
+			return inputStream.read(buffer, offset, count);
+		});
 	}
 
 	/// <summary>
 	/// Closes the wrapped streams, closing a shared stream only once.
 	/// </summary>
-	public void close()
+	public virtual void close()
 	{
-		if(isClosed)
-			return;
-		try
+		SequentialExecutions.execute(this, () =>
 		{
-			outputStream.close();
-		}
-		finally
-		{
-			if(!ReferenceEquals(outputStream, inputStream))
-				inputStream.close();
-		}
+			if(isClosed)
+				return;
+			try
+			{
+				outputStream.close();
+			}
+			finally
+			{
+				if(!ReferenceEquals(outputStream, inputStream))
+					inputStream.close();
+			}
+		});
 	}
 }
 /// <summary>

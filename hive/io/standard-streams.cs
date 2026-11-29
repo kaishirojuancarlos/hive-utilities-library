@@ -1,6 +1,7 @@
 ﻿namespace hive.io;
 
 using hive.data;
+using hive.execution;
 using hive.io.core;
 using hive.io.filesystem;
 using System.Buffers.Binary;
@@ -51,6 +52,7 @@ public class ByteStream: OutputStream, InputStream, ConvertibleTo<byte[]>
 		];
 		this.parentOutput = parentOutput;
 		this.parentInput = parentInput;
+		SequentialExecutions.associateWith(this, parentOutput, parentInput);
 	}
 	/// <summary>
 	/// Creates a byte stream with the specified buffer size and the default store capacity.
@@ -77,12 +79,12 @@ public class ByteStream: OutputStream, InputStream, ConvertibleTo<byte[]>
 	/// Gets whether this stream has been closed.
 	/// </summary>
 	public bool isClosed
-		=> closed;
+		=> SequentialExecutions.execute(this, () => closed);
 	/// <summary>
 	/// Gets the number of bytes currently stored locally, including buffered bytes.
 	/// </summary>
 	public int size
-		=> storeSize + bufferSize;
+		=> SequentialExecutions.execute(this, () => storeSize + bufferSize);
 
 	/// <summary>
 	/// Writes bytes to the local store and then forwards them to the optional parent output.
@@ -92,40 +94,46 @@ public class ByteStream: OutputStream, InputStream, ConvertibleTo<byte[]>
 	/// <param name="count">The number of bytes to write.</param>
 	public void write(byte[] data, int offset, int count)
 	{
-		ensureOpen();
-		ArgumentNullException.ThrowIfNull(data);
-		ArgumentOutOfRangeException.ThrowIfNegative(offset);
-		ArgumentOutOfRangeException.ThrowIfNegative(count);
-		if(offset > data.Length - count)
-			throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the data array.");
-		if(!dynamicallyExpand && count > store.Length - size)
-			throw new InvalidOperationException("Not enough space in the store to write the data.");
-		int writtenOffset = offset;
-		int writtenCount = count;
-		while(count > 0)
+		SequentialExecutions.execute(this, () =>
 		{
-			int available = buffer.Length - bufferSize;
-			int amount = Math.Min(available, count);
-			Array.Copy(data, offset, buffer, bufferSize, amount);
-			bufferSize += amount;
-			offset += amount;
-			count -= amount;
-			if(bufferSize == buffer.Length)
-				flushLocal();
-		}
-		if(parentOutput is null || writtenCount == 0)
-			return;
-		flushLocal();
-		parentOutput.write(data, writtenOffset, writtenCount);
+			ensureOpen();
+			ArgumentNullException.ThrowIfNull(data);
+			ArgumentOutOfRangeException.ThrowIfNegative(offset);
+			ArgumentOutOfRangeException.ThrowIfNegative(count);
+			if(offset > data.Length - count)
+				throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the data array.");
+			if(!dynamicallyExpand && count > store.Length - size)
+				throw new InvalidOperationException("Not enough space in the store to write the data.");
+			int writtenOffset = offset;
+			int writtenCount = count;
+			while(count > 0)
+			{
+				int available = buffer.Length - bufferSize;
+				int amount = Math.Min(available, count);
+				Array.Copy(data, offset, buffer, bufferSize, amount);
+				bufferSize += amount;
+				offset += amount;
+				count -= amount;
+				if(bufferSize == buffer.Length)
+					flushLocal();
+			}
+			if(parentOutput is null || writtenCount == 0)
+				return;
+			flushLocal();
+			parentOutput.write(data, writtenOffset, writtenCount);
+		});
 	}
 	/// <summary>
 	/// Moves buffered bytes into the local store and flushes the optional parent output.
 	/// </summary>
 	public void flush()
 	{
-		ensureOpen();
-		flushLocal();
-		parentOutput?.flush();
+		SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			flushLocal();
+			parentOutput?.flush();
+		});
 	}
 	/// <summary>
 	/// Moves pending buffer contents into the local store.
@@ -148,21 +156,24 @@ public class ByteStream: OutputStream, InputStream, ConvertibleTo<byte[]>
 	/// <returns>The number of bytes read, or a negative value when no parent input is available or it has ended.</returns>
 	public int read(byte[] buffer, int offset, int count)
 	{
-		ensureOpen();
-		ArgumentNullException.ThrowIfNull(buffer);
-		ArgumentOutOfRangeException.ThrowIfNegative(offset);
-		ArgumentOutOfRangeException.ThrowIfNegative(count);
-		if(offset > buffer.Length - count)
-			throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the buffer array.");
-		if(count == 0)
-			return 0;
-		flush();
-		if(readPosition >= storeSize)
-			return parentInput?.read(buffer, offset, count) ?? -1;
-		int amount = Math.Min(count, storeSize - readPosition);
-		Array.Copy(store, readPosition, buffer, offset, amount);
-		readPosition += amount;
-		return amount;
+		return SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			ArgumentNullException.ThrowIfNull(buffer);
+			ArgumentOutOfRangeException.ThrowIfNegative(offset);
+			ArgumentOutOfRangeException.ThrowIfNegative(count);
+			if(offset > buffer.Length - count)
+				throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the buffer array.");
+			if(count == 0)
+				return 0;
+			flush();
+			if(readPosition >= storeSize)
+				return parentInput?.read(buffer, offset, count) ?? -1;
+			int amount = Math.Min(count, storeSize - readPosition);
+			Array.Copy(store, readPosition, buffer, offset, amount);
+			readPosition += amount;
+			return amount;
+		});
 	}
 
 	/// <summary>
@@ -172,11 +183,13 @@ public class ByteStream: OutputStream, InputStream, ConvertibleTo<byte[]>
 	/// <returns>A copy of the locally stored bytes.</returns>
 	byte[] ConvertibleTo<byte[]>.convert<T>()
 	{
-		// flush();
-		byte[] result = new byte[size];
-		Array.Copy(store, 0, result, 0, storeSize);
-		Array.Copy(buffer, 0, result, storeSize, bufferSize);
-		return result;
+		return SequentialExecutions.execute(this, () =>
+		{
+			byte[] result = new byte[storeSize + bufferSize];
+			Array.Copy(store, 0, result, 0, storeSize);
+			Array.Copy(buffer, 0, result, storeSize, bufferSize);
+			return result;
+		});
 	}
 
 	/// <summary>
@@ -214,16 +227,19 @@ public class ByteStream: OutputStream, InputStream, ConvertibleTo<byte[]>
 	/// </summary>
 	public void close()
 	{
-		if(isClosed)
-			return;
-		try
+		SequentialExecutions.execute(this, () =>
 		{
-			flush();
-		}
-		finally
-		{
-			closed = true;
-		}
+			if(isClosed)
+				return;
+			try
+			{
+				flush();
+			}
+			finally
+			{
+				closed = true;
+			}
+		});
 	}
 }
 
@@ -282,6 +298,7 @@ public class StringStream: OutputStream, InputStream, ConvertibleTo<string>
 		];
 		this.parentOutput = parentOutput;
 		this.parentInput = parentInput;
+		SequentialExecutions.associateWith(this, parentOutput, parentInput);
 	}
 	/// <summary>
 	/// Creates a string stream with the specified buffer size and the default store capacity.
@@ -307,12 +324,12 @@ public class StringStream: OutputStream, InputStream, ConvertibleTo<string>
 	/// Gets whether this stream has been closed.
 	/// </summary>
 	public bool isClosed
-		=> closed;
+		=> SequentialExecutions.execute(this, () => closed);
 	/// <summary>
 	/// Gets the number of characters currently stored locally, including buffered characters.
 	/// </summary>
 	public int size
-		=> storeSize + bufferSize;
+		=> SequentialExecutions.execute(this, () => storeSize + bufferSize);
 
 	/// <summary>
 	/// Writes a string to the local store and then forwards its UTF-8 representation to the optional parent output.
@@ -320,8 +337,11 @@ public class StringStream: OutputStream, InputStream, ConvertibleTo<string>
 	/// <param name="data">The string to write.</param>
 	public void write(string data)
 	{
-		ArgumentNullException.ThrowIfNull(data);
-		write(data.asCharArray, 0, data.Length);
+		SequentialExecutions.execute(this, () =>
+		{
+			ArgumentNullException.ThrowIfNull(data);
+			write(data.asCharArray, 0, data.Length);
+		});
 	}
 	/// <summary>
 	/// Writes a character range to the local store and then forwards its UTF-8 representation to the optional parent output.
@@ -331,41 +351,47 @@ public class StringStream: OutputStream, InputStream, ConvertibleTo<string>
 	/// <param name="count">The number of characters to write.</param>
 	public void write(char[] data, int offset, int count)
 	{
-		ensureOpen();
-		ArgumentNullException.ThrowIfNull(data);
-		ArgumentOutOfRangeException.ThrowIfNegative(offset);
-		ArgumentOutOfRangeException.ThrowIfNegative(count);
-		if(offset > data.Length - count)
-			throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the data array.");
-		if(!dynamicallyExpand && count > store.Length - size)
-			throw new InvalidOperationException("Not enough space in the store to write the data.");
-		int writtenOffset = offset;
-		int writtenCount = count;
-		while(count > 0)
+		SequentialExecutions.execute(this, () =>
 		{
-			int available = buffer.Length - bufferSize;
-			int amount = Math.Min(available, count);
-			Array.Copy(data, offset, buffer, bufferSize, amount);
-			bufferSize += amount;
-			offset += amount;
-			count -= amount;
-			if(bufferSize == buffer.Length)
-				flushLocal();
-		}
-		if(parentOutput is null || writtenCount == 0)
-			return;
-		flushLocal();
-		byte[] encoded = Encoding.UTF8.GetBytes(data, writtenOffset, writtenCount);
-		parentOutput.write(encoded, 0, encoded.Length);
+			ensureOpen();
+			ArgumentNullException.ThrowIfNull(data);
+			ArgumentOutOfRangeException.ThrowIfNegative(offset);
+			ArgumentOutOfRangeException.ThrowIfNegative(count);
+			if(offset > data.Length - count)
+				throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the data array.");
+			if(!dynamicallyExpand && count > store.Length - size)
+				throw new InvalidOperationException("Not enough space in the store to write the data.");
+			int writtenOffset = offset;
+			int writtenCount = count;
+			while(count > 0)
+			{
+				int available = buffer.Length - bufferSize;
+				int amount = Math.Min(available, count);
+				Array.Copy(data, offset, buffer, bufferSize, amount);
+				bufferSize += amount;
+				offset += amount;
+				count -= amount;
+				if(bufferSize == buffer.Length)
+					flushLocal();
+			}
+			if(parentOutput is null || writtenCount == 0)
+				return;
+			flushLocal();
+			byte[] encoded = Encoding.UTF8.GetBytes(data, writtenOffset, writtenCount);
+			parentOutput.write(encoded, 0, encoded.Length);
+		});
 	}
 	/// <summary>
 	/// Moves buffered characters into the local store and flushes the optional parent output.
 	/// </summary>
 	public void flush()
 	{
-		ensureOpen();
-		flushLocal();
-		parentOutput?.flush();
+		SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			flushLocal();
+			parentOutput?.flush();
+		});
 	}
 	/// <summary>
 	/// Moves pending buffer contents into the local store.
@@ -388,23 +414,26 @@ public class StringStream: OutputStream, InputStream, ConvertibleTo<string>
 	/// <returns>The number of characters read, zero for an empty read, or a negative value when no parent input remains.</returns>
 	public int read(char[] buffer, int offset, int count)
 	{
-		ensureOpen();
-		ArgumentNullException.ThrowIfNull(buffer);
-		ArgumentOutOfRangeException.ThrowIfNegative(offset);
-		ArgumentOutOfRangeException.ThrowIfNegative(count);
-		if(offset > buffer.Length - count)
-			throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the buffer array.");
-		if(count == 0)
-			return 0;
-		if(pendingEncodedBytes is not null)
-			throw new InvalidOperationException("Character reads cannot continue until the pending encoded bytes have been read.");
-		flush();
-		if(readPosition >= storeSize)
-			return readFromParent(buffer, offset, count);
-		int amount = Math.Min(count, storeSize - readPosition);
-		Array.Copy(store, readPosition, buffer, offset, amount);
-		readPosition += amount;
-		return amount;
+		return SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			ArgumentNullException.ThrowIfNull(buffer);
+			ArgumentOutOfRangeException.ThrowIfNegative(offset);
+			ArgumentOutOfRangeException.ThrowIfNegative(count);
+			if(offset > buffer.Length - count)
+				throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the buffer array.");
+			if(count == 0)
+				return 0;
+			if(pendingEncodedBytes is not null)
+				throw new InvalidOperationException("Character reads cannot continue until the pending encoded bytes have been read.");
+			flush();
+			if(readPosition >= storeSize)
+				return readFromParent(buffer, offset, count);
+			int amount = Math.Min(count, storeSize - readPosition);
+			Array.Copy(store, readPosition, buffer, offset, amount);
+			readPosition += amount;
+			return amount;
+		});
 	}
 	/// <summary>
 	/// Decodes parent input incrementally as UTF-8 and returns available characters.
@@ -457,10 +486,13 @@ public class StringStream: OutputStream, InputStream, ConvertibleTo<string>
 	/// <returns>A string containing the locally stored characters.</returns>
 	string ConvertibleTo<string>.convert<T>()
 	{
-		char[] result = new char[size];
-		Array.Copy(store, 0, result, 0, storeSize);
-		Array.Copy(buffer, 0, result, storeSize, bufferSize);
-		return new string(result);
+		return SequentialExecutions.execute(this, () =>
+		{
+			char[] result = new char[storeSize + bufferSize];
+			Array.Copy(store, 0, result, 0, storeSize);
+			Array.Copy(buffer, 0, result, storeSize, bufferSize);
+			return new string(result);
+		});
 	}
 
 	/// <summary>
@@ -498,16 +530,19 @@ public class StringStream: OutputStream, InputStream, ConvertibleTo<string>
 	/// </summary>
 	public void close()
 	{
-		if(closed)
-			return;
-		try
+		SequentialExecutions.execute(this, () =>
 		{
-			flush();
-		}
-		finally
-		{
-			closed = true;
-		}
+			if(closed)
+				return;
+			try
+			{
+				flush();
+			}
+			finally
+			{
+				closed = true;
+			}
+		});
 	}
 
 	/// <summary>
@@ -518,14 +553,17 @@ public class StringStream: OutputStream, InputStream, ConvertibleTo<string>
 	/// <param name="count">The number of bytes to decode.</param>
 	public void write(byte[] data, int offset, int count)
 	{
-		ensureOpen();
-		ArgumentNullException.ThrowIfNull(data);
-		ArgumentOutOfRangeException.ThrowIfNegative(offset);
-		ArgumentOutOfRangeException.ThrowIfNegative(count);
-		if(offset > data.Length - count)
-			throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the data array.");
-		string value = Encoding.UTF8.GetString(data, offset, count);
-		write(value);
+		SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			ArgumentNullException.ThrowIfNull(data);
+			ArgumentOutOfRangeException.ThrowIfNegative(offset);
+			ArgumentOutOfRangeException.ThrowIfNegative(count);
+			if(offset > data.Length - count)
+				throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the data array.");
+			string value = Encoding.UTF8.GetString(data, offset, count);
+			write(value);
+		});
 	}
 	/// <summary>
 	/// Reads local characters encoded as UTF-8, then reads bytes directly from the optional parent input.
@@ -536,29 +574,32 @@ public class StringStream: OutputStream, InputStream, ConvertibleTo<string>
 	/// <returns>The number of bytes read, or a negative value when no parent input remains.</returns>
 	public int read(byte[] buffer, int offset, int count)
 	{
-		ensureOpen();
-		ArgumentNullException.ThrowIfNull(buffer);
-		ArgumentOutOfRangeException.ThrowIfNegative(offset);
-		ArgumentOutOfRangeException.ThrowIfNegative(count);
-		if(offset > buffer.Length - count)
-			throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the buffer array.");
-		if(count == 0)
-			return 0;
-		flush();
-		if(pendingEncodedBytes is not null)
-			return readPendingEncodedBytes(buffer, offset, count);
-		if(readPosition >= storeSize)
+		return SequentialExecutions.execute(this, () =>
 		{
-			if(parentInput is null)
-				return -1;
-			if(parentReadMode == ParentReadMode.Characters)
-				throw new InvalidOperationException("Parent input cannot be read as bytes after character reads have started.");
-			parentReadMode = ParentReadMode.Bytes;
-			return parentInput.read(buffer, offset, count);
-		}
-		pendingEncodedBytes = Encoding.UTF8.GetBytes(store, readPosition, storeSize - readPosition);
-		pendingEncodedCharEnd = storeSize;
-		return readPendingEncodedBytes(buffer, offset, count);
+			ensureOpen();
+			ArgumentNullException.ThrowIfNull(buffer);
+			ArgumentOutOfRangeException.ThrowIfNegative(offset);
+			ArgumentOutOfRangeException.ThrowIfNegative(count);
+			if(offset > buffer.Length - count)
+				throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the buffer array.");
+			if(count == 0)
+				return 0;
+			flush();
+			if(pendingEncodedBytes is not null)
+				return readPendingEncodedBytes(buffer, offset, count);
+			if(readPosition >= storeSize)
+			{
+				if(parentInput is null)
+					return -1;
+				if(parentReadMode == ParentReadMode.Characters)
+					throw new InvalidOperationException("Parent input cannot be read as bytes after character reads have started.");
+				parentReadMode = ParentReadMode.Bytes;
+				return parentInput.read(buffer, offset, count);
+			}
+			pendingEncodedBytes = Encoding.UTF8.GetBytes(store, readPosition, storeSize - readPosition);
+			pendingEncodedCharEnd = storeSize;
+			return readPendingEncodedBytes(buffer, offset, count);
+		});
 	}
 	/// <summary>
 	/// Copies pending UTF-8 bytes into the destination and advances the corresponding character position when complete.
@@ -623,25 +664,42 @@ public class DataStream: OutputStream, InputStream
 	private bool closed;
 
 	/// <summary>
-	/// Creates a data stream over at least one parent input or output stream.
+	/// Creates a data stream over a parent stream, using it for each direction it supports.
+	/// </summary>
+	/// <param name="parentStream">The source and/or destination for bytes.</param>
+	/// <exception cref="ArgumentNullException"><paramref name="parentStream"/> is <see langword="null"/>.</exception>
+	/// <exception cref="ArgumentException"><paramref name="parentStream"/> supports neither input nor output.</exception>
+	public DataStream(Stream parentStream)
+	{
+		ArgumentNullException.ThrowIfNull(parentStream);
+		parentOutput = parentStream as OutputStream;
+		parentInput = parentStream as InputStream;
+		if(parentOutput is null && parentInput is null)
+			throw new ArgumentException("The parent stream must support input, output, or both.", nameof(parentStream));
+		SequentialExecutions.associateWith(this, parentStream);
+	}
+
+	/// <summary>
+	/// Creates a data stream over separate parent input and output streams.
 	/// </summary>
 	/// <param name="parentOutput">The destination for written bytes, or <see langword="null"/> when output is unavailable.</param>
 	/// <param name="parentInput">The source for read bytes, or <see langword="null"/> when input is unavailable.</param>
 	/// <exception cref="ArgumentException">Neither parent stream was provided.</exception>
-	public DataStream(OutputStream? parentOutput = null, InputStream? parentInput = null)
+	public DataStream(OutputStream? parentOutput, InputStream? parentInput)
 	{
 		if(parentOutput is null && parentInput is null)
 			throw new ArgumentException("At least one parent stream must be provided.");
 
 		this.parentOutput = parentOutput;
 		this.parentInput = parentInput;
+		SequentialExecutions.associateWith(this, parentOutput, parentInput);
 	}
 
 	/// <summary>
 	/// Gets whether this data stream has been closed.
 	/// </summary>
 	public bool isClosed
-		=> closed;
+		=> SequentialExecutions.execute(this, () => closed);
 
 	/// <summary>
 	/// Writes the specified range of bytes to the parent output stream.
@@ -652,16 +710,19 @@ public class DataStream: OutputStream, InputStream
 	/// <exception cref="InvalidOperationException">This data stream has no output stream.</exception>
 	public void write(byte[] data, int offset, int count)
 	{
-		ensureOpen();
-		ArgumentNullException.ThrowIfNull(data);
-		ArgumentOutOfRangeException.ThrowIfNegative(offset);
-		ArgumentOutOfRangeException.ThrowIfNegative(count);
-		if(offset > data.Length - count)
-			throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the data array.");
-		if(parentOutput is null)
-			throw new InvalidOperationException("This data stream has no output stream.");
+		SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			ArgumentNullException.ThrowIfNull(data);
+			ArgumentOutOfRangeException.ThrowIfNegative(offset);
+			ArgumentOutOfRangeException.ThrowIfNegative(count);
+			if(offset > data.Length - count)
+				throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the data array.");
+			if(parentOutput is null)
+				throw new InvalidOperationException("This data stream has no output stream.");
 
-		parentOutput.write(data, offset, count);
+			parentOutput.write(data, offset, count);
+		});
 	}
 
 	/// <summary>
@@ -669,8 +730,11 @@ public class DataStream: OutputStream, InputStream
 	/// </summary>
 	public void flush()
 	{
-		ensureOpen();
-		parentOutput?.flush();
+		SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			parentOutput?.flush();
+		});
 	}
 
 	/// <summary>
@@ -683,16 +747,19 @@ public class DataStream: OutputStream, InputStream
 	/// <exception cref="InvalidOperationException">This data stream has no input stream.</exception>
 	public int read(byte[] buffer, int offset, int count)
 	{
-		ensureOpen();
-		ArgumentNullException.ThrowIfNull(buffer);
-		ArgumentOutOfRangeException.ThrowIfNegative(offset);
-		ArgumentOutOfRangeException.ThrowIfNegative(count);
-		if(offset > buffer.Length - count)
-			throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the buffer array.");
-		if(parentInput is null)
-			throw new InvalidOperationException("This data stream has no input stream.");
+		return SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			ArgumentNullException.ThrowIfNull(buffer);
+			ArgumentOutOfRangeException.ThrowIfNegative(offset);
+			ArgumentOutOfRangeException.ThrowIfNegative(count);
+			if(offset > buffer.Length - count)
+				throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the buffer array.");
+			if(parentInput is null)
+				throw new InvalidOperationException("This data stream has no input stream.");
 
-		return parentInput.read(buffer, offset, count);
+			return parentInput.read(buffer, offset, count);
+		});
 	}
 
 	/// <summary>
@@ -700,16 +767,19 @@ public class DataStream: OutputStream, InputStream
 	/// </summary>
 	public void close()
 	{
-		if(closed)
-			return;
-		try
+		SequentialExecutions.execute(this, () =>
 		{
-			parentOutput?.flush();
-		}
-		finally
-		{
-			closed = true;
-		}
+			if(closed)
+				return;
+			try
+			{
+				parentOutput?.flush();
+			}
+			finally
+			{
+				closed = true;
+			}
+		});
 	}
 
 	/// <summary>
@@ -736,33 +806,36 @@ public static class DataStreamExtensions
 		/// <param name="value">The value to serialize.</param>
 		public void write<T>(T value)
 		{
-			if(value is DataStreamWritable writable)
+			SequentialExecutions.execute(instance, () =>
 			{
-				writable.writeTo(instance);
-				return;
-			}
+				if(value is DataStreamWritable writable)
+				{
+					writable.writeTo(instance);
+					return;
+				}
 
-			switch(value)
-			{
-				case bool typedValue: instance.writeBoolean(typedValue); return;
-				case byte typedValue: instance.writeByte(typedValue); return;
-				case sbyte typedValue: instance.writeSByte(typedValue); return;
-				case char typedValue: instance.writeChar(typedValue); return;
-				case short typedValue: instance.writeInt16(typedValue); return;
-				case ushort typedValue: instance.writeUInt16(typedValue); return;
-				case int typedValue: instance.writeInt32(typedValue); return;
-				case uint typedValue: instance.writeUInt32(typedValue); return;
-				case long typedValue: instance.writeInt64(typedValue); return;
-				case ulong typedValue: instance.writeUInt64(typedValue); return;
-				case float typedValue: instance.writeSingle(typedValue); return;
-				case double typedValue: instance.writeDouble(typedValue); return;
-				case decimal typedValue: instance.writeDecimal(typedValue); return;
-				case DateTime typedValue: instance.writeDateTime(typedValue); return;
-				case string typedValue: instance.writeString(typedValue); return;
-				case null: throw new ArgumentNullException(nameof(value));
-				default:
-					throw new NotSupportedException($"Values of type {typeof(T)} are not supported by DataStream.");
-			}
+				switch(value)
+				{
+					case bool typedValue: instance.writeBoolean(typedValue); return;
+					case byte typedValue: instance.writeByte(typedValue); return;
+					case sbyte typedValue: instance.writeSByte(typedValue); return;
+					case char typedValue: instance.writeChar(typedValue); return;
+					case short typedValue: instance.writeInt16(typedValue); return;
+					case ushort typedValue: instance.writeUInt16(typedValue); return;
+					case int typedValue: instance.writeInt32(typedValue); return;
+					case uint typedValue: instance.writeUInt32(typedValue); return;
+					case long typedValue: instance.writeInt64(typedValue); return;
+					case ulong typedValue: instance.writeUInt64(typedValue); return;
+					case float typedValue: instance.writeSingle(typedValue); return;
+					case double typedValue: instance.writeDouble(typedValue); return;
+					case decimal typedValue: instance.writeDecimal(typedValue); return;
+					case DateTime typedValue: instance.writeDateTime(typedValue); return;
+					case string typedValue: instance.writeString(typedValue); return;
+					case null: throw new ArgumentNullException(nameof(value));
+					default:
+						throw new NotSupportedException($"Values of type {typeof(T)} are not supported by DataStream.");
+				}
+			});
 		}
 
 		/// <summary>
@@ -772,36 +845,39 @@ public static class DataStreamExtensions
 		/// <returns>The deserialized value.</returns>
 		public T read<T>()
 		{
-			Type valueType = typeof(T);
-			if(typeof(DataStreamReadable).IsAssignableFrom(valueType))
+			return SequentialExecutions.execute(instance, () =>
 			{
-				if(valueType.IsAbstract || valueType.IsInterface || (!valueType.IsValueType && valueType.GetConstructor(Type.EmptyTypes) is null))
-					throw new InvalidOperationException($"Readable type {valueType} must be concrete and have a parameterless constructor.");
+				Type valueType = typeof(T);
+				if(typeof(DataStreamReadable).IsAssignableFrom(valueType))
+				{
+					if(valueType.IsAbstract || valueType.IsInterface || (!valueType.IsValueType && valueType.GetConstructor(Type.EmptyTypes) is null))
+						throw new InvalidOperationException($"Readable type {valueType} must be concrete and have a parameterless constructor.");
 
-				if(Activator.CreateInstance(valueType) is not DataStreamReadable readable)
-					throw new InvalidOperationException($"Could not create readable type {valueType}.");
+					if(Activator.CreateInstance(valueType) is not DataStreamReadable readable)
+						throw new InvalidOperationException($"Could not create readable type {valueType}.");
 
-				readable.readFrom(instance);
-				return (T)readable;
-			}
+					readable.readFrom(instance);
+					return (T)readable;
+				}
 
-			object value = valueType == typeof(bool) ? instance.readBoolean()
-				: valueType == typeof(byte) ? instance.readByte()
-				: valueType == typeof(sbyte) ? instance.readSByte()
-				: valueType == typeof(char) ? instance.readChar()
-				: valueType == typeof(short) ? instance.readInt16()
-				: valueType == typeof(ushort) ? instance.readUInt16()
-				: valueType == typeof(int) ? instance.readInt32()
-				: valueType == typeof(uint) ? instance.readUInt32()
-				: valueType == typeof(long) ? instance.readInt64()
-				: valueType == typeof(ulong) ? instance.readUInt64()
-				: valueType == typeof(float) ? instance.readSingle()
-				: valueType == typeof(double) ? instance.readDouble()
-				: valueType == typeof(decimal) ? instance.readDecimal()
-				: valueType == typeof(DateTime) ? instance.readDateTime()
-				: valueType == typeof(string) ? instance.readString()
-				: throw new NotSupportedException($"Values of type {valueType} are not supported by DataStream.");
-			return (T)value;
+				object value = valueType == typeof(bool) ? instance.readBoolean()
+					: valueType == typeof(byte) ? instance.readByte()
+					: valueType == typeof(sbyte) ? instance.readSByte()
+					: valueType == typeof(char) ? instance.readChar()
+					: valueType == typeof(short) ? instance.readInt16()
+					: valueType == typeof(ushort) ? instance.readUInt16()
+					: valueType == typeof(int) ? instance.readInt32()
+					: valueType == typeof(uint) ? instance.readUInt32()
+					: valueType == typeof(long) ? instance.readInt64()
+					: valueType == typeof(ulong) ? instance.readUInt64()
+					: valueType == typeof(float) ? instance.readSingle()
+					: valueType == typeof(double) ? instance.readDouble()
+					: valueType == typeof(decimal) ? instance.readDecimal()
+					: valueType == typeof(DateTime) ? instance.readDateTime()
+					: valueType == typeof(string) ? instance.readString()
+					: throw new NotSupportedException($"Values of type {valueType} are not supported by DataStream.");
+				return (T)value;
+			});
 		}
 
 		/// <summary>Writes a Boolean as one byte, using zero for false and one for true.</summary>
@@ -923,17 +999,21 @@ public static class DataStreamExtensions
 		/// <param name="value">The value to write.</param>
 		public void writeDecimal(decimal value)
 		{
-			foreach(int part in decimal.GetBits(value))
-				instance.writeInt32(part);
+			SequentialExecutions.execute(instance, () =>
+			{
+				foreach(int part in decimal.GetBits(value))
+					instance.writeInt32(part);
+			});
 		}
 		/// <summary>Reads a decimal value from four 32-bit integer components.</summary>
 		/// <returns>The decimal value read.</returns>
-		public decimal readDecimal() => new([
-			instance.readInt32(),
-			instance.readInt32(),
-			instance.readInt32(),
-			instance.readInt32()
-		]);
+		public decimal readDecimal()
+			=> SequentialExecutions.execute(instance, () => new decimal([
+				instance.readInt32(),
+				instance.readInt32(),
+				instance.readInt32(),
+				instance.readInt32()
+			]));
 		/// <summary>Writes a date and time using its binary representation.</summary>
 		/// <param name="value">The date and time to write.</param>
 		public void writeDateTime(DateTime value) => instance.writeInt64(value.ToBinary());
@@ -944,20 +1024,26 @@ public static class DataStreamExtensions
 		/// <param name="value">The string to write.</param>
 		public void writeString(string value)
 		{
-			ArgumentNullException.ThrowIfNull(value);
-			byte[] bytes = Encoding.UTF8.GetBytes(value);
-			instance.writeInt32(bytes.Length);
-			if(bytes.Length > 0)
-				instance.write(bytes, 0, bytes.Length);
+			SequentialExecutions.execute(instance, () =>
+			{
+				ArgumentNullException.ThrowIfNull(value);
+				byte[] bytes = Encoding.UTF8.GetBytes(value);
+				instance.writeInt32(bytes.Length);
+				if(bytes.Length > 0)
+					instance.write(bytes, 0, bytes.Length);
+			});
 		}
 		/// <summary>Reads a length-prefixed UTF-8 string.</summary>
 		/// <returns>The decoded string.</returns>
 		public string readString()
 		{
-			int length = instance.readInt32();
-			if(length < 0)
-				throw new InvalidDataException("String length cannot be negative.");
-			return new UTF8Encoding(false, true).GetString(readExactly(instance, length));
+			return SequentialExecutions.execute(instance, () =>
+			{
+				int length = instance.readInt32();
+				if(length < 0)
+					throw new InvalidDataException("String length cannot be negative.");
+				return new UTF8Encoding(false, true).GetString(readExactly(instance, length));
+			});
 		}
 	}
 
@@ -969,16 +1055,233 @@ public static class DataStreamExtensions
 	/// <returns>An array containing exactly the requested bytes.</returns>
 	private static byte[] readExactly(DataStream stream, int count)
 	{
-		byte[] bytes = new byte[count];
-		int totalRead = 0;
-		while(totalRead < count)
+		return SequentialExecutions.execute(stream, () =>
 		{
-			int amountRead = stream.read(bytes, totalRead, count - totalRead);
-			if(amountRead <= 0)
-				throw new EndOfStreamException("The input stream ended before all data could be read.");
-			totalRead += amountRead;
-		}
-		return bytes;
+			byte[] bytes = new byte[count];
+			int totalRead = 0;
+			while(totalRead < count)
+			{
+				int amountRead = stream.read(bytes, totalRead, count - totalRead);
+				if(amountRead <= 0)
+					throw new EndOfStreamException("The input stream ended before all data could be read.");
+				totalRead += amountRead;
+			}
+			return bytes;
+		});
+	}
+}
+
+/// <summary>
+/// Reads and writes text through optional parent streams using a configurable character encoding.
+/// </summary>
+public sealed class PrintStream: OutputStream, InputStream
+{
+	private readonly OutputStream? parentOutput;
+	private readonly InputStream? parentInput;
+	private bool closed;
+
+	/// <summary>
+	/// Creates a print stream over a parent stream, using it for each direction it supports.
+	/// </summary>
+	/// <param name="parentStream">The source and/or destination for encoded text.</param>
+	/// <param name="defaultEncoding">The encoding used when a text operation does not specify one; defaults to UTF-8.</param>
+	/// <exception cref="ArgumentNullException"><paramref name="parentStream"/> is <see langword="null"/>.</exception>
+	/// <exception cref="ArgumentException"><paramref name="parentStream"/> supports neither input nor output.</exception>
+	public PrintStream(Stream parentStream, Encoding? defaultEncoding = null)
+	{
+		ArgumentNullException.ThrowIfNull(parentStream);
+		parentOutput = parentStream as OutputStream;
+		parentInput = parentStream as InputStream;
+		if(parentOutput is null && parentInput is null)
+			throw new ArgumentException("The parent stream must support input, output, or both.", nameof(parentStream));
+		SequentialExecutions.associateWith(this, parentStream);
+
+		this.defaultEncoding = defaultEncoding ?? Encoding.UTF8;
+	}
+
+	/// <summary>
+	/// Creates a print stream over separate parent input and output streams.
+	/// </summary>
+	/// <param name="parentOutput">The destination for encoded text, or <see langword="null"/> when output is unavailable.</param>
+	/// <param name="parentInput">The source of encoded text, or <see langword="null"/> when input is unavailable.</param>
+	/// <param name="defaultEncoding">The encoding used when a text operation does not specify one; defaults to UTF-8.</param>
+	/// <exception cref="ArgumentException">Neither parent stream was provided.</exception>
+	public PrintStream(OutputStream? parentOutput, InputStream? parentInput, Encoding? defaultEncoding = null)
+	{
+		if(parentOutput is null && parentInput is null)
+			throw new ArgumentException("At least one parent stream must be provided.");
+
+		this.parentOutput = parentOutput;
+		this.parentInput = parentInput;
+		SequentialExecutions.associateWith(this, parentOutput, parentInput);
+		this.defaultEncoding = defaultEncoding ?? Encoding.UTF8;
+	}
+
+	/// <summary>
+	/// Gets the encoding used when a text operation does not specify another encoding.
+	/// </summary>
+	public Encoding defaultEncoding { get; }
+
+	/// <summary>
+	/// Gets whether this print stream has been closed.
+	/// </summary>
+	public bool isClosed
+		=> SequentialExecutions.execute(this, () => closed);
+
+	/// <summary>
+	/// Encodes and writes text using the specified encoding or the default encoding.
+	/// </summary>
+	/// <param name="data">The text to write.</param>
+	/// <param name="encoding">The encoding to use, or <see langword="null"/> to use <see cref="defaultEncoding"/>.</param>
+	/// <exception cref="InvalidOperationException">This print stream has no output stream.</exception>
+	public void print(string data, Encoding? encoding = null)
+	{
+		SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			ArgumentNullException.ThrowIfNull(data);
+			if(parentOutput is null)
+				throw new InvalidOperationException("This print stream has no output stream.");
+
+			byte[] bytes = (encoding ?? defaultEncoding).GetBytes(data);
+			parentOutput.write(bytes, 0, bytes.Length);
+		});
+	}
+	/// <summary>
+	/// Encodes and writes text followed by the platform newline using the specified encoding or the default encoding.
+	/// </summary>
+	/// <param name="data">The text to write before the newline.</param>
+	/// <param name="encoding">The encoding to use, or <see langword="null"/> to use <see cref="defaultEncoding"/>.</param>
+	/// <exception cref="InvalidOperationException">This print stream has no output stream.</exception>
+	public void printIn(string data, Encoding? encoding = null)
+	{
+		SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			ArgumentNullException.ThrowIfNull(data);
+			if(parentOutput is null)
+				throw new InvalidOperationException("This print stream has no output stream.");
+
+			byte[] bytes = (encoding ?? defaultEncoding).GetBytes(data + Environment.NewLine);
+			parentOutput.write(bytes, 0, bytes.Length);
+		});
+	}
+
+	/// <summary>
+	/// Writes bytes interpreted as text in the default encoding, re-encoding them before forwarding.
+	/// </summary>
+	/// <param name="data">The encoded text bytes to write.</param>
+	/// <param name="offset">The zero-based index of the first byte to write.</param>
+	/// <param name="count">The number of bytes to write.</param>
+	/// <exception cref="InvalidOperationException">This print stream has no output stream.</exception>
+	public void write(byte[] data, int offset, int count)
+	{
+		SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			ArgumentNullException.ThrowIfNull(data);
+			ArgumentOutOfRangeException.ThrowIfNegative(offset);
+			ArgumentOutOfRangeException.ThrowIfNegative(count);
+			if(offset > data.Length - count)
+				throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the data array.");
+			if(parentOutput is null)
+				throw new InvalidOperationException("This print stream has no output stream.");
+
+			print(defaultEncoding.GetString(data, offset, count));
+		});
+	}
+
+	/// <summary>
+	/// Flushes the parent output stream when one is configured.
+	/// </summary>
+	public void flush()
+	{
+		SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			parentOutput?.flush();
+		});
+	}
+
+	/// <summary>
+	/// Reads bytes from the parent input stream.
+	/// </summary>
+	/// <param name="buffer">The destination byte array.</param>
+	/// <param name="offset">The zero-based index at which to place the first byte read.</param>
+	/// <param name="count">The maximum number of bytes to read.</param>
+	/// <returns>The number of bytes read, or a negative value when the parent input reaches its end.</returns>
+	/// <exception cref="InvalidOperationException">This print stream has no input stream.</exception>
+	public int read(byte[] buffer, int offset, int count)
+	{
+		return SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			ArgumentNullException.ThrowIfNull(buffer);
+			ArgumentOutOfRangeException.ThrowIfNegative(offset);
+			ArgumentOutOfRangeException.ThrowIfNegative(count);
+			if(offset > buffer.Length - count)
+				throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the buffer array.");
+			if(parentInput is null)
+				throw new InvalidOperationException("This print stream has no input stream.");
+
+			return parentInput.read(buffer, offset, count);
+		});
+	}
+
+	/// <summary>
+	/// Reads all remaining text from the parent input stream using the specified encoding or the default encoding.
+	/// </summary>
+	/// <param name="encoding">The encoding to use, or <see langword="null"/> to use <see cref="defaultEncoding"/>.</param>
+	/// <returns>The decoded text.</returns>
+	/// <exception cref="InvalidOperationException">This print stream has no input stream.</exception>
+	public string readFormatted(Encoding? encoding = null)
+	{
+		return SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			if(parentInput is null)
+				throw new InvalidOperationException("This print stream has no input stream.");
+
+			using MemoryStream contents = new();
+			byte[] buffer = new byte[8192];
+			while(true)
+			{
+				int bytesRead = parentInput.read(buffer, 0, buffer.Length);
+				if(bytesRead < 0)
+					break;
+				if(bytesRead == 0)
+					break;
+				contents.Write(buffer, 0, bytesRead);
+			}
+
+			return (encoding ?? defaultEncoding).GetString(contents.ToArray());
+		});
+	}
+
+	/// <summary>
+	/// Flushes output and closes this wrapper without closing its parent streams.
+	/// </summary>
+	public void close()
+	{
+		SequentialExecutions.execute(this, () =>
+		{
+			if(closed)
+				return;
+			try
+			{
+				parentOutput?.flush();
+			}
+			finally
+			{
+				closed = true;
+			}
+		});
+	}
+
+	private void ensureOpen()
+	{
+		if(closed)
+			throw new ObjectDisposedException(nameof(PrintStream));
 	}
 }
 
@@ -994,104 +1297,377 @@ public interface EntryStream: OutputStream, InputStream
 }
 
 /// <summary>
+/// Specifies file creation behavior and the operations permitted on a file stream.
+/// </summary>
+[Flags]
+public enum FileAccessMode
+{
+    /// <summary>No file operation or access is permitted.</summary>
+    None = 0,
+    /// <summary>Open an existing file.</summary>
+    Open = 1,
+    /// <summary>Create a file; when combined with <see cref="Open"/>, create it only if it does not exist.</summary>
+    Create = 2,
+    /// <summary>Append writes directly to the end of the file without adding a newline, creating it if needed; this takes precedence over <see cref="Open"/>.</summary>
+    Append = 4,
+    /// <summary>Permit reading the file.</summary>
+    Read = 8,
+    /// <summary>Permit writing the file.</summary>
+    Write = 16,
+    /// <summary>Append writes to the end of the file, prefixing the first non-empty write with the UTF-8 encoded platform newline when the file is non-empty.</summary>
+    AppendWithNewline = 32,
+    /// <summary>Open or create the file and permit reading and writing.</summary>
+    Default = Open | Create | Read | Write
+}
+
+/// <summary>
+/// Specifies access to a directory snapshot stream.
+/// </summary>
+[Flags]
+public enum DirectoryAccessMode
+{
+    /// <summary>No directory operation or access is permitted.</summary>
+    None = 0,
+    /// <summary>Permit reading the directory's child-path snapshot.</summary>
+    Read = 1,
+    /// <summary>Request write access. Directory snapshot streams do not support writing.</summary>
+    Write = 2,
+    /// <summary>Permit reading the directory's child-path snapshot.</summary>
+    Default = Read
+}
+
+/// <summary>
+/// Specifies which operations other file handles may perform while a file stream is open.
+/// </summary>
+[Flags]
+public enum FileShareMode
+{
+    /// <summary>Do not share the file with other handles.</summary>
+    None = 0,
+    /// <summary>Allow other handles to read the file.</summary>
+    Read = 1,
+    /// <summary>Allow other handles to write to the file.</summary>
+    Write = 2,
+    /// <summary>Allow other handles to delete or rename the file.</summary>
+    Delete = 4,
+    /// <summary>Allow the handle to be inherited by child processes.</summary>
+    Inheritable = 8
+}
+
+/// <summary>
 /// Reads and writes the contents of a filesystem file.
 /// </summary>
-public sealed class FileStream: EntryStream
+public sealed class FileStream: EntryStream, DirectionalSeekableStream
 {
     private readonly SystemFileStream stream;
+    private readonly FileAccessMode accessMode;
+    private long inputPosition;
+    private long outputPosition;
+    private bool appendWithNewlineHandled;
     private bool closed;
 
     /// <summary>
-    /// Opens the file represented by the specified entry.
+    /// Opens the file represented by the specified entry using the requested access mode.
     /// </summary>
     /// <param name="entry">The entry identifying the file.</param>
-    /// <param name="mode">The file creation and opening behavior.</param>
-    /// <param name="access">The permitted read and write operations.</param>
+    /// <param name="accessMode">The file creation behavior and permitted operations.</param>
     /// <param name="share">The sharing permissions for other file handles.</param>
     /// <exception cref="ArgumentException">The entry already refers to a directory.</exception>
-    public FileStream(Entry entry, FileMode mode = FileMode.OpenOrCreate, FileAccess access = FileAccess.ReadWrite, FileShare share = FileShare.None)
+    public FileStream(Entry entry, FileAccessMode accessMode = FileAccessMode.Default, FileShareMode share = FileShareMode.None)
+        : this(entry, accessMode, share, Stream.defaultBufferSize) { }
+
+    /// <summary>
+    /// Opens the file represented by the specified entry with a custom buffer size and default access mode.
+    /// </summary>
+    /// <param name="entry">The entry identifying the file.</param>
+    /// <param name="bufferSize">The size, in bytes, of the file stream's buffer.</param>
+    /// <exception cref="ArgumentException">The entry already refers to a directory.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="bufferSize"/> is not positive.</exception>
+    public FileStream(Entry entry, int bufferSize)
+        : this(entry, FileAccessMode.Default, FileShareMode.None, bufferSize) { }
+
+    /// <summary>
+    /// Opens the file represented by the specified entry with a custom buffer size and access mode.
+    /// </summary>
+    /// <param name="entry">The entry identifying the file.</param>
+    /// <param name="accessMode">The file creation behavior and permitted operations.</param>
+    /// <param name="bufferSize">The size, in bytes, of the file stream's buffer.</param>
+    public FileStream(Entry entry, FileAccessMode accessMode, int bufferSize)
+        : this(entry, accessMode, FileShareMode.None, bufferSize) { }
+
+    /// <summary>
+    /// Opens the file represented by the specified entry with a custom buffer size, access mode, and sharing settings.
+    /// </summary>
+    /// <param name="entry">The entry identifying the file.</param>
+    /// <param name="accessMode">The file creation behavior and permitted operations.</param>
+    /// <param name="share">The sharing permissions for other file handles.</param>
+    /// <param name="bufferSize">The size, in bytes, of the file stream's buffer.</param>
+    public FileStream(Entry entry, FileAccessMode accessMode, FileShareMode share, int bufferSize)
     {
         ArgumentNullException.ThrowIfNull(entry);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bufferSize);
         if(entry.isADirectory)
             throw new ArgumentException("A file stream cannot be opened for a directory.", nameof(entry));
         this.entry = entry;
-        stream = new SystemFileStream(entry.path, mode, access, share);
+        this.accessMode = accessMode;
+        stream = openFile(entry.path, accessMode, share, bufferSize);
+        inputPosition = stream.Position;
+        outputPosition = (accessMode & (FileAccessMode.Append | FileAccessMode.AppendWithNewline)) != 0 ? stream.Length : stream.Position;
     }
 
     /// <summary>
-    /// Opens the file at the specified path.
+    /// Opens the file at the specified path with the default access mode and a custom buffer size.
     /// </summary>
     /// <param name="path">The path identifying the file.</param>
-    /// <param name="mode">The file creation and opening behavior.</param>
-    /// <param name="access">The permitted read and write operations.</param>
+    /// <param name="bufferSize">The size, in bytes, of the file stream's buffer.</param>
+    public FileStream(string path, int bufferSize)
+        : this(new Entry(path), bufferSize) { }
+
+    /// <summary>
+    /// Opens the file at the specified path using the requested access mode.
+    /// </summary>
+    /// <param name="path">The path identifying the file.</param>
+    /// <param name="accessMode">The file creation behavior and permitted operations.</param>
     /// <param name="share">The sharing permissions for other file handles.</param>
-    public FileStream(string path, FileMode mode = FileMode.OpenOrCreate, FileAccess access = FileAccess.ReadWrite, FileShare share = FileShare.None)
-        : this(new Entry(path), mode, access, share) { }
+    public FileStream(string path, FileAccessMode accessMode = FileAccessMode.Default, FileShareMode share = FileShareMode.None)
+        : this(new Entry(path), accessMode, share) { }
+
+    /// <summary>
+    /// Opens the file at the specified path with a custom buffer size and access mode.
+    /// </summary>
+    /// <param name="path">The path identifying the file.</param>
+    /// <param name="accessMode">The file creation behavior and permitted operations.</param>
+    /// <param name="bufferSize">The size, in bytes, of the file stream's buffer.</param>
+    public FileStream(string path, FileAccessMode accessMode, int bufferSize)
+        : this(new Entry(path), accessMode, bufferSize) { }
+
+    /// <summary>
+    /// Opens the file at the specified path with a custom buffer size, access mode, and sharing settings.
+    /// </summary>
+    /// <param name="path">The path identifying the file.</param>
+    /// <param name="accessMode">The file creation behavior and permitted operations.</param>
+    /// <param name="share">The sharing permissions for other file handles.</param>
+    /// <param name="bufferSize">The size, in bytes, of the file stream's buffer.</param>
+    public FileStream(string path, FileAccessMode accessMode, FileShareMode share, int bufferSize)
+        : this(new Entry(path), accessMode, share, bufferSize) { }
 
     /// <inheritdoc />
     public Entry entry { get; }
 
+    /// <summary>
+    /// Gets or sets the output byte position in the file. Setting it resets both input and output positions.
+    /// </summary>
+    public long position
+    {
+        get
+        {
+            return SequentialExecutions.execute(this, () =>
+            {
+                ensureOpen();
+                return outputPosition;
+            });
+        }
+        set
+        {
+            SequentialExecutions.execute(this, () =>
+            {
+                ensureOpen();
+                ArgumentOutOfRangeException.ThrowIfNegative(value);
+                stream.Flush();
+                inputPosition = value;
+                outputPosition = value;
+            });
+        }
+    }
+
+    /// <summary>
+    /// Gets or sets the next byte position used by reads.
+    /// </summary>
+    public long readPosition
+    {
+        get
+        {
+            return SequentialExecutions.execute(this, () =>
+            {
+                ensureOpen();
+                return inputPosition;
+            });
+        }
+        set
+        {
+            SequentialExecutions.execute(this, () =>
+            {
+                ensureOpen();
+                ArgumentOutOfRangeException.ThrowIfNegative(value);
+                inputPosition = value;
+            });
+        }
+    }
+
+    /// <summary>
+    /// Gets or sets the next byte position used by writes.
+    /// </summary>
+    public long writePosition
+    {
+        get
+        {
+            return SequentialExecutions.execute(this, () =>
+            {
+                ensureOpen();
+                return outputPosition;
+            });
+        }
+        set
+        {
+            SequentialExecutions.execute(this, () =>
+            {
+                ensureOpen();
+                ArgumentOutOfRangeException.ThrowIfNegative(value);
+                outputPosition = value;
+            });
+        }
+    }
+
     /// <inheritdoc />
     public bool isClosed
-        => closed;
+        => SequentialExecutions.execute(this, () => closed);
 
     /// <inheritdoc />
     public void write(byte[] data, int offset, int count)
     {
-        ensureOpen();
-        ArgumentNullException.ThrowIfNull(data);
-        ArgumentOutOfRangeException.ThrowIfNegative(offset);
-        ArgumentOutOfRangeException.ThrowIfNegative(count);
-        if(offset > data.Length - count)
-            throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the data array.");
-        if(!stream.CanWrite)
-            throw new NotSupportedException("The file stream does not support writing.");
-        stream.Write(data, offset, count);
+        SequentialExecutions.execute(this, () =>
+        {
+            ensureOpen();
+            ArgumentNullException.ThrowIfNull(data);
+            ArgumentOutOfRangeException.ThrowIfNegative(offset);
+            ArgumentOutOfRangeException.ThrowIfNegative(count);
+            if(offset > data.Length - count)
+                throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the data array.");
+            if((accessMode & (FileAccessMode.Write | FileAccessMode.Append | FileAccessMode.AppendWithNewline)) == 0 || !stream.CanWrite)
+                throw new NotSupportedException("The file stream does not support writing.");
+            bool append = (accessMode & (FileAccessMode.Append | FileAccessMode.AppendWithNewline)) != 0;
+            if(append)
+                stream.Position = stream.Length;
+            else
+                stream.Position = outputPosition;
+            if(count > 0 && !appendWithNewlineHandled && (accessMode & FileAccessMode.AppendWithNewline) != 0)
+            {
+                if(stream.Length > 0)
+                {
+                    byte[] newline = Encoding.UTF8.GetBytes(Environment.NewLine);
+                    stream.Write(newline, 0, newline.Length);
+                }
+                appendWithNewlineHandled = true;
+            }
+            stream.Write(data, offset, count);
+            outputPosition = stream.Position;
+        });
     }
 
     /// <inheritdoc />
     public void flush()
     {
-        ensureOpen();
-        stream.Flush();
+        SequentialExecutions.execute(this, () =>
+        {
+            ensureOpen();
+            stream.Flush();
+        });
     }
 
     /// <inheritdoc />
     public int read(byte[] buffer, int offset, int count)
     {
-        ensureOpen();
-        ArgumentNullException.ThrowIfNull(buffer);
-        ArgumentOutOfRangeException.ThrowIfNegative(offset);
-        ArgumentOutOfRangeException.ThrowIfNegative(count);
-        if(offset > buffer.Length - count)
-            throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the buffer array.");
-        if(count == 0)
-            return 0;
-        if(!stream.CanRead)
-            throw new NotSupportedException("The file stream does not support reading.");
-        int bytesRead = stream.Read(buffer, offset, count);
-        return bytesRead == 0 ? -1 : bytesRead;
+        return SequentialExecutions.execute(this, () =>
+        {
+            ensureOpen();
+            ArgumentNullException.ThrowIfNull(buffer);
+            ArgumentOutOfRangeException.ThrowIfNegative(offset);
+            ArgumentOutOfRangeException.ThrowIfNegative(count);
+            if(offset > buffer.Length - count)
+                throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the buffer array.");
+            if(count == 0)
+                return 0;
+            if((accessMode & FileAccessMode.Read) == 0 || !stream.CanRead)
+                throw new NotSupportedException("The file stream does not support reading.");
+            stream.Flush();
+            stream.Position = inputPosition;
+            int bytesRead = stream.Read(buffer, offset, count);
+            inputPosition = stream.Position;
+            return bytesRead == 0 ? -1 : bytesRead;
+        });
     }
 
     /// <inheritdoc />
     public void close()
     {
-        if(closed)
-            return;
-        try
+        SequentialExecutions.execute(this, () =>
         {
-            stream.Dispose();
-        }
-        finally
-        {
-            closed = true;
-        }
+            if(closed)
+                return;
+            try
+            {
+                stream.Dispose();
+            }
+            finally
+            {
+                closed = true;
+            }
+        });
     }
 
     private void ensureOpen()
     {
         if(closed)
             throw new ObjectDisposedException(nameof(FileStream));
+    }
+
+    private static SystemFileStream openFile(string path, FileAccessMode accessMode, FileShareMode share, int bufferSize)
+    {
+        const FileAccessMode validAccessModes = FileAccessMode.Open | FileAccessMode.Create | FileAccessMode.Append | FileAccessMode.Read | FileAccessMode.Write | FileAccessMode.AppendWithNewline;
+        const FileShareMode validShareModes = FileShareMode.Read | FileShareMode.Write | FileShareMode.Delete | FileShareMode.Inheritable;
+        if((accessMode & ~validAccessModes) != 0)
+            throw new ArgumentOutOfRangeException(nameof(accessMode), accessMode, "The file access mode contains unsupported flags.");
+        if((share & ~validShareModes) != 0)
+            throw new ArgumentOutOfRangeException(nameof(share), share, "The file sharing mode contains unsupported flags.");
+
+        bool open = (accessMode & FileAccessMode.Open) != 0;
+        bool create = (accessMode & FileAccessMode.Create) != 0;
+        bool append = (accessMode & (FileAccessMode.Append | FileAccessMode.AppendWithNewline)) != 0;
+        bool canRead = (accessMode & FileAccessMode.Read) != 0;
+        bool canWrite = (accessMode & (FileAccessMode.Write | FileAccessMode.Append | FileAccessMode.AppendWithNewline)) != 0;
+        if(!open && !create && !append)
+            throw new ArgumentException("A file access mode must include Open, Create, or Append.", nameof(accessMode));
+        if(!canRead && !canWrite)
+            throw new ArgumentException("A file access mode must include Read, Write, or Append.", nameof(accessMode));
+        if(create && !open && !append && !canWrite)
+            throw new ArgumentException("Creating or replacing a file requires write access.", nameof(accessMode));
+
+        System.IO.FileMode fileMode = append
+            ? System.IO.FileMode.OpenOrCreate
+            : open && create
+                ? System.IO.FileMode.OpenOrCreate
+                : open
+                    ? System.IO.FileMode.Open
+                    : System.IO.FileMode.Create;
+        System.IO.FileAccess fileAccess = canRead && canWrite
+            ? System.IO.FileAccess.ReadWrite
+            : canRead
+                ? System.IO.FileAccess.Read
+                : System.IO.FileAccess.Write;
+        System.IO.FileShare fileShare = System.IO.FileShare.None;
+        if((share & FileShareMode.Read) != 0)
+            fileShare |= System.IO.FileShare.Read;
+        if((share & FileShareMode.Write) != 0)
+            fileShare |= System.IO.FileShare.Write;
+        if((share & FileShareMode.Delete) != 0)
+            fileShare |= System.IO.FileShare.Delete;
+        if((share & FileShareMode.Inheritable) != 0)
+            fileShare |= System.IO.FileShare.Inheritable;
+
+        SystemFileStream stream = new(path, fileMode, fileAccess, fileShare, bufferSize);
+        if(append)
+            stream.Position = canRead ? 0 : stream.Length;
+        return stream;
     }
 }
 
@@ -1110,8 +1686,48 @@ public sealed class DirectoryStream: EntryStream
     /// <param name="entry">The directory to enumerate.</param>
     /// <exception cref="DirectoryNotFoundException">The entry does not resolve to a directory.</exception>
     public DirectoryStream(Entry entry)
+        : this(entry, DirectoryAccessMode.Default, Stream.defaultBufferSize) { }
+
+    /// <summary>
+    /// Creates a read-only stream over the immediate child paths of a directory with a custom buffer size.
+    /// </summary>
+    /// <param name="entry">The directory to enumerate.</param>
+    /// <param name="bufferSize">The requested buffer size, which must be positive.</param>
+    /// <exception cref="DirectoryNotFoundException">The entry does not resolve to a directory.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="bufferSize"/> is not positive.</exception>
+    public DirectoryStream(Entry entry, int bufferSize)
+        : this(entry, DirectoryAccessMode.Default, bufferSize) { }
+
+    /// <summary>
+    /// Creates a stream over the immediate child paths of a directory using the requested access mode.
+    /// </summary>
+    /// <param name="entry">The directory to enumerate.</param>
+    /// <param name="accessMode">The permitted directory operations.</param>
+    /// <exception cref="DirectoryNotFoundException">The entry does not resolve to a directory.</exception>
+    /// <exception cref="NotSupportedException">The requested access mode includes writing.</exception>
+    public DirectoryStream(Entry entry, DirectoryAccessMode accessMode)
+        : this(entry, accessMode, Stream.defaultBufferSize) { }
+
+    /// <summary>
+    /// Creates a stream over the immediate child paths of a directory using the requested access mode and buffer size.
+    /// </summary>
+    /// <param name="entry">The directory to enumerate.</param>
+    /// <param name="accessMode">The permitted directory operations.</param>
+    /// <param name="bufferSize">The requested buffer size, which must be positive.</param>
+    /// <exception cref="DirectoryNotFoundException">The entry does not resolve to a directory.</exception>
+    /// <exception cref="NotSupportedException">The requested access mode includes writing.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="bufferSize"/> is not positive or the access mode contains unknown flags.</exception>
+    public DirectoryStream(Entry entry, DirectoryAccessMode accessMode, int bufferSize)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bufferSize);
         ArgumentNullException.ThrowIfNull(entry);
+        const DirectoryAccessMode validAccessModes = DirectoryAccessMode.Read | DirectoryAccessMode.Write;
+        if((accessMode & ~validAccessModes) != 0)
+            throw new ArgumentOutOfRangeException(nameof(accessMode), accessMode, "The directory access mode contains unsupported flags.");
+        if((accessMode & DirectoryAccessMode.Write) != 0)
+            throw new NotSupportedException("Directory snapshot streams are read-only.");
+        if((accessMode & DirectoryAccessMode.Read) == 0)
+            throw new ArgumentException("A directory access mode must include Read.", nameof(accessMode));
         if(!entry.isADirectory)
             throw new DirectoryNotFoundException($"The entry '{entry.path}' does not refer to a directory.");
         this.entry = entry;
@@ -1124,12 +1740,39 @@ public sealed class DirectoryStream: EntryStream
     /// <param name="path">The path of the directory to enumerate.</param>
     public DirectoryStream(string path) : this(new Entry(path)) { }
 
+    /// <summary>
+    /// Creates a read-only stream over the immediate child paths of a directory with a custom buffer size.
+    /// </summary>
+    /// <param name="path">The path of the directory to enumerate.</param>
+    /// <param name="bufferSize">The requested buffer size, which must be positive.</param>
+    /// <exception cref="DirectoryNotFoundException">The path does not resolve to a directory.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="bufferSize"/> is not positive.</exception>
+    public DirectoryStream(string path, int bufferSize) : this(new Entry(path), bufferSize) { }
+
+    /// <summary>
+    /// Creates a stream over the immediate child paths of a directory using the requested access mode.
+    /// </summary>
+    /// <param name="path">The path of the directory to enumerate.</param>
+    /// <param name="accessMode">The permitted directory operations.</param>
+    /// <exception cref="NotSupportedException">The requested access mode includes writing.</exception>
+    public DirectoryStream(string path, DirectoryAccessMode accessMode) : this(new Entry(path), accessMode) { }
+
+    /// <summary>
+    /// Creates a stream over the immediate child paths of a directory using the requested access mode and buffer size.
+    /// </summary>
+    /// <param name="path">The path of the directory to enumerate.</param>
+    /// <param name="accessMode">The permitted directory operations.</param>
+    /// <param name="bufferSize">The requested buffer size, which must be positive.</param>
+    /// <exception cref="NotSupportedException">The requested access mode includes writing.</exception>
+    public DirectoryStream(string path, DirectoryAccessMode accessMode, int bufferSize)
+        : this(new Entry(path), accessMode, bufferSize) { }
+
     /// <inheritdoc />
     public Entry entry { get; }
 
     /// <inheritdoc />
     public bool isClosed
-        => closed;
+        => SequentialExecutions.execute(this, () => closed);
 
     /// <summary>
     /// Directory listings are read-only; attempting to write throws <see cref="NotSupportedException"/>.
@@ -1139,44 +1782,50 @@ public sealed class DirectoryStream: EntryStream
     /// <param name="count">The number of bytes to write.</param>
     public void write(byte[] data, int offset, int count)
     {
-        ensureOpen();
-        ArgumentNullException.ThrowIfNull(data);
-        ArgumentOutOfRangeException.ThrowIfNegative(offset);
-        ArgumentOutOfRangeException.ThrowIfNegative(count);
-        if(offset > data.Length - count)
-            throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the data array.");
-        throw new NotSupportedException("Directory streams are read-only.");
+        SequentialExecutions.execute(this, () =>
+        {
+            ensureOpen();
+            ArgumentNullException.ThrowIfNull(data);
+            ArgumentOutOfRangeException.ThrowIfNegative(offset);
+            ArgumentOutOfRangeException.ThrowIfNegative(count);
+            if(offset > data.Length - count)
+                throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the data array.");
+            throw new NotSupportedException("Directory streams are read-only.");
+        });
     }
 
     /// <inheritdoc />
     public void flush()
     {
-        ensureOpen();
+        SequentialExecutions.execute(this, ensureOpen);
     }
 
     /// <inheritdoc />
     public int read(byte[] buffer, int offset, int count)
     {
-        ensureOpen();
-        ArgumentNullException.ThrowIfNull(buffer);
-        ArgumentOutOfRangeException.ThrowIfNegative(offset);
-        ArgumentOutOfRangeException.ThrowIfNegative(count);
-        if(offset > buffer.Length - count)
-            throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the buffer array.");
-        if(count == 0)
-            return 0;
-        if(readPosition >= contents.Length)
-            return -1;
-        int bytesRead = Math.Min(count, contents.Length - readPosition);
-        Array.Copy(contents, readPosition, buffer, offset, bytesRead);
-        readPosition += bytesRead;
-        return bytesRead;
+        return SequentialExecutions.execute(this, () =>
+        {
+            ensureOpen();
+            ArgumentNullException.ThrowIfNull(buffer);
+            ArgumentOutOfRangeException.ThrowIfNegative(offset);
+            ArgumentOutOfRangeException.ThrowIfNegative(count);
+            if(offset > buffer.Length - count)
+                throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the buffer array.");
+            if(count == 0)
+                return 0;
+            if(readPosition >= contents.Length)
+                return -1;
+            int bytesRead = Math.Min(count, contents.Length - readPosition);
+            Array.Copy(contents, readPosition, buffer, offset, bytesRead);
+            readPosition += bytesRead;
+            return bytesRead;
+        });
     }
 
     /// <inheritdoc />
     public void close()
     {
-        closed = true;
+        SequentialExecutions.execute(this, () => closed = true);
     }
 
     private void ensureOpen()
@@ -1184,4 +1833,652 @@ public sealed class DirectoryStream: EntryStream
         if(closed)
             throw new ObjectDisposedException(nameof(DirectoryStream));
     }
+}
+
+public static class StandardStreams
+{
+	private static (OutputStream? output, InputStream? input) getParentStreams(Stream instance)
+	{
+		ArgumentNullException.ThrowIfNull(instance);
+		OutputStream? output = instance as OutputStream;
+		InputStream? input = instance as InputStream;
+		if(output is null && input is null)
+			throw new ArgumentException("The stream must support input, output, or both.", nameof(instance));
+		return (output, input);
+	}
+
+	/// <summary>Wraps this stream with a local byte store and optional parent input and output.</summary>
+	/// <param name="instance">The input stream, output stream, or duplex stream to wrap.</param>
+	public static ByteStream asByteStream(this Stream instance)
+	{
+		(OutputStream? parentOutput, InputStream? parentInput) = getParentStreams(instance);
+		return new ByteStream(Stream.defaultBufferSize, Stream.defaultStoreSize, parentOutput, parentInput);
+	}
+
+	/// <summary>Wraps this stream with a local byte store and a custom write-buffer size.</summary>
+	/// <param name="instance">The input stream, output stream, or duplex stream to wrap.</param>
+	/// <param name="bufferSize">The write-buffer capacity in bytes.</param>
+	public static ByteStream asByteStream(this Stream instance, int bufferSize)
+	{
+		(OutputStream? parentOutput, InputStream? parentInput) = getParentStreams(instance);
+		return new ByteStream(bufferSize, Stream.defaultStoreSize, parentOutput, parentInput);
+	}
+
+	/// <summary>Wraps this stream with a local byte store and custom buffer and store sizes.</summary>
+	/// <param name="instance">The input stream, output stream, or duplex stream to wrap.</param>
+	/// <param name="bufferSize">The write-buffer capacity in bytes.</param>
+	/// <param name="storeSize">The initial local-store capacity in bytes.</param>
+	public static ByteStream asByteStream(this Stream instance, int bufferSize, int storeSize)
+	{
+		(OutputStream? parentOutput, InputStream? parentInput) = getParentStreams(instance);
+		return new ByteStream(bufferSize, storeSize, parentOutput, parentInput);
+	}
+
+	/// <summary>Wraps this stream with a local character store and optional parent input and output.</summary>
+	/// <param name="instance">The input stream, output stream, or duplex stream to wrap.</param>
+	public static StringStream asStringStream(this Stream instance)
+	{
+		(OutputStream? parentOutput, InputStream? parentInput) = getParentStreams(instance);
+		return new StringStream(Stream.defaultBufferSize, Stream.defaultStoreSize, parentOutput, parentInput);
+	}
+
+	/// <summary>Wraps this stream with a local character store and a custom write-buffer size.</summary>
+	/// <param name="instance">The input stream, output stream, or duplex stream to wrap.</param>
+	/// <param name="bufferSize">The write-buffer capacity in characters.</param>
+	public static StringStream asStringStream(this Stream instance, int bufferSize)
+	{
+		(OutputStream? parentOutput, InputStream? parentInput) = getParentStreams(instance);
+		return new StringStream(bufferSize, Stream.defaultStoreSize, parentOutput, parentInput);
+	}
+
+	/// <summary>Wraps this stream with a local character store and custom buffer and store sizes.</summary>
+	/// <param name="instance">The input stream, output stream, or duplex stream to wrap.</param>
+	/// <param name="bufferSize">The write-buffer capacity in characters.</param>
+	/// <param name="storeSize">The initial local-store capacity in characters.</param>
+	public static StringStream asStringStream(this Stream instance, int bufferSize, int storeSize)
+	{
+		(OutputStream? parentOutput, InputStream? parentInput) = getParentStreams(instance);
+		return new StringStream(bufferSize, storeSize, parentOutput, parentInput);
+	}
+
+	/// <summary>Wraps this stream with typed data serialization support, detecting its input and output capabilities.</summary>
+	/// <param name="instance">The input stream, output stream, or duplex stream to wrap.</param>
+	public static DataStream asDataStream(this Stream instance)
+		=> new DataStream(instance);
+
+	/// <summary>Wraps this stream with text encoding and decoding support.</summary>
+	/// <param name="instance">The input stream, output stream, or duplex stream to wrap.</param>
+	/// <param name="defaultEncoding">The encoding used when text operations do not specify one; defaults to UTF-8.</param>
+	public static PrintStream asPrintStream(this Stream instance, Encoding? defaultEncoding = null)
+		=> new PrintStream(instance, defaultEncoding);
+
+	/// <summary>Opens this entry as a file stream using the requested access and sharing modes.</summary>
+	/// <param name="instance">The entry identifying the file.</param>
+	/// <param name="accessMode">The file creation behavior and permitted operations.</param>
+	/// <param name="share">The sharing permissions for other file handles.</param>
+	public static FileStream asFileStream(this Entry instance, FileAccessMode accessMode = FileAccessMode.Default, FileShareMode share = FileShareMode.None)
+		=> new FileStream(instance, accessMode, share);
+
+	/// <summary>Opens this entry as a file stream with a custom buffer size and default access mode.</summary>
+	/// <param name="instance">The entry identifying the file.</param>
+	/// <param name="bufferSize">The file stream buffer capacity in bytes.</param>
+	public static FileStream asFileStream(this Entry instance, int bufferSize)
+		=> new FileStream(instance, bufferSize);
+
+	/// <summary>Opens this entry as a file stream with a custom buffer size and access mode.</summary>
+	/// <param name="instance">The entry identifying the file.</param>
+	/// <param name="accessMode">The file creation behavior and permitted operations.</param>
+	/// <param name="bufferSize">The file stream buffer capacity in bytes.</param>
+	public static FileStream asFileStream(this Entry instance, FileAccessMode accessMode, int bufferSize)
+		=> new FileStream(instance, accessMode, bufferSize);
+
+	/// <summary>Opens this entry as a file stream with a custom buffer size, access mode, and sharing settings.</summary>
+	/// <param name="instance">The entry identifying the file.</param>
+	/// <param name="accessMode">The file creation behavior and permitted operations.</param>
+	/// <param name="share">The sharing permissions for other file handles.</param>
+	/// <param name="bufferSize">The file stream buffer capacity in bytes.</param>
+	public static FileStream asFileStream(this Entry instance, FileAccessMode accessMode, FileShareMode share, int bufferSize)
+		=> new FileStream(instance, accessMode, share, bufferSize);
+
+	/// <summary>Opens the specified path as a file stream using the requested access and sharing modes.</summary>
+	/// <param name="path">The path identifying the file.</param>
+	/// <param name="accessMode">The file creation behavior and permitted operations.</param>
+	/// <param name="share">The sharing permissions for other file handles.</param>
+	public static FileStream asFileStream(this string path, FileAccessMode accessMode = FileAccessMode.Default, FileShareMode share = FileShareMode.None)
+		=> new FileStream(path, accessMode, share);
+
+	/// <summary>Opens the specified path as a file stream with a custom buffer size and default access mode.</summary>
+	/// <param name="path">The path identifying the file.</param>
+	/// <param name="bufferSize">The file stream buffer capacity in bytes.</param>
+	public static FileStream asFileStream(this string path, int bufferSize)
+		=> new FileStream(path, bufferSize);
+
+	/// <summary>Opens the specified path as a file stream with a custom buffer size and access mode.</summary>
+	/// <param name="path">The path identifying the file.</param>
+	/// <param name="accessMode">The file creation behavior and permitted operations.</param>
+	/// <param name="bufferSize">The file stream buffer capacity in bytes.</param>
+	public static FileStream asFileStream(this string path, FileAccessMode accessMode, int bufferSize)
+		=> new FileStream(path, accessMode, bufferSize);
+
+	/// <summary>Opens the specified path as a file stream with a custom buffer size, access mode, and sharing settings.</summary>
+	/// <param name="path">The path identifying the file.</param>
+	/// <param name="accessMode">The file creation behavior and permitted operations.</param>
+	/// <param name="share">The sharing permissions for other file handles.</param>
+	/// <param name="bufferSize">The file stream buffer capacity in bytes.</param>
+	public static FileStream asFileStream(this string path, FileAccessMode accessMode, FileShareMode share, int bufferSize)
+		=> new FileStream(path, accessMode, share, bufferSize);
+
+	/// <summary>Creates a read-only snapshot stream for this directory entry.</summary>
+	/// <param name="instance">The directory entry to enumerate.</param>
+	public static DirectoryStream asDirectoryStream(this Entry instance)
+		=> new DirectoryStream(instance);
+
+	/// <summary>Creates a snapshot stream for this directory entry using the requested access mode.</summary>
+	/// <param name="instance">The directory entry to enumerate.</param>
+	/// <param name="accessMode">The permitted directory operations.</param>
+	public static DirectoryStream asDirectoryStream(this Entry instance, DirectoryAccessMode accessMode)
+		=> new DirectoryStream(instance, accessMode);
+
+	/// <summary>Creates a read-only snapshot stream for this directory entry.</summary>
+	/// <param name="instance">The directory entry to enumerate.</param>
+	/// <param name="bufferSize">The requested buffer size.</param>
+	public static DirectoryStream asDirectoryStream(this Entry instance, int bufferSize)
+		=> new DirectoryStream(instance, bufferSize);
+
+	/// <summary>Creates a snapshot stream for this directory entry using the requested access mode and buffer size.</summary>
+	/// <param name="instance">The directory entry to enumerate.</param>
+	/// <param name="accessMode">The permitted directory operations.</param>
+	/// <param name="bufferSize">The requested buffer size.</param>
+	public static DirectoryStream asDirectoryStream(this Entry instance, DirectoryAccessMode accessMode, int bufferSize)
+		=> new DirectoryStream(instance, accessMode, bufferSize);
+
+	/// <summary>Creates a read-only snapshot stream for the specified directory path.</summary>
+	/// <param name="path">The directory path to enumerate.</param>
+	public static DirectoryStream asDirectoryStream(this string path)
+		=> new DirectoryStream(path);
+
+	/// <summary>Creates a read-only snapshot stream for the specified directory path using the requested access mode.</summary>
+	/// <param name="path">The directory path to enumerate.</param>
+	/// <param name="accessMode">The permitted directory operations.</param>
+	public static DirectoryStream asDirectoryStream(this string path, DirectoryAccessMode accessMode)
+		=> new DirectoryStream(path, accessMode);
+
+	/// <summary>Creates a read-only snapshot stream for the specified directory path.</summary>
+	/// <param name="path">The directory path to enumerate.</param>
+	/// <param name="bufferSize">The requested buffer size.</param>
+	public static DirectoryStream asDirectoryStream(this string path, int bufferSize)
+		=> new DirectoryStream(path, bufferSize);
+
+	/// <summary>Creates a read-only snapshot stream for the specified directory path using the requested access mode and buffer size.</summary>
+	/// <param name="path">The directory path to enumerate.</param>
+	/// <param name="accessMode">The permitted directory operations.</param>
+	/// <param name="bufferSize">The requested buffer size.</param>
+	public static DirectoryStream asDirectoryStream(this string path, DirectoryAccessMode accessMode, int bufferSize)
+		=> new DirectoryStream(path, accessMode, bufferSize);
+}
+
+/// <summary>
+/// Adds a configurable write buffer in front of an output stream.
+/// </summary>
+public class OutputBufferStream: OutputStream
+{
+	private readonly byte[] buffer;
+	private int bufferSize;
+	private bool closed;
+
+	/// <summary>
+	/// Gets the wrapped output stream.
+	/// </summary>
+	protected readonly OutputStream outputStream;
+
+	/// <summary>
+	/// Creates a buffered output stream over the specified stream.
+	/// </summary>
+	/// <param name="outputStream">The destination for buffered bytes.</param>
+	public OutputBufferStream(OutputStream outputStream)
+		: this(outputStream, Stream.defaultBufferSize) { }
+
+	/// <summary>
+	/// Creates a buffered output stream over the specified stream with a custom buffer capacity.
+	/// </summary>
+	/// <param name="outputStream">The destination for buffered bytes.</param>
+	/// <param name="bufferSize">The capacity of the additional buffer in bytes.</param>
+	public OutputBufferStream(OutputStream outputStream, int bufferSize)
+	{
+		this.outputStream = outputStream
+			?? throw new ArgumentNullException(nameof(outputStream));
+		if(bufferSize <= 0)
+			throw new ArgumentOutOfRangeException(nameof(bufferSize), "Buffer size must be greater than zero.");
+		buffer = new byte[bufferSize];
+		SequentialExecutions.associateWith(this, outputStream);
+	}
+
+	/// <summary>
+	/// Gets whether this stream or its wrapped output stream has been closed.
+	/// </summary>
+	public bool isClosed
+		=> SequentialExecutions.execute(this, () => closed || outputStream.isClosed);
+
+	/// <summary>
+	/// Buffers bytes and forwards full buffers to the wrapped output stream.
+	/// </summary>
+	/// <param name="data">The byte array containing the data.</param>
+	/// <param name="offset">The zero-based index of the first byte to write.</param>
+	/// <param name="count">The number of bytes to write.</param>
+	public void write(byte[] data, int offset, int count)
+	{
+		SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			ArgumentNullException.ThrowIfNull(data);
+			ArgumentOutOfRangeException.ThrowIfNegative(offset);
+			ArgumentOutOfRangeException.ThrowIfNegative(count);
+			if(offset > data.Length - count)
+				throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the data array.");
+
+			while(count > 0)
+			{
+				int amount = Math.Min(buffer.Length - bufferSize, count);
+				Array.Copy(data, offset, buffer, bufferSize, amount);
+				bufferSize += amount;
+				offset += amount;
+				count -= amount;
+				if(bufferSize == buffer.Length)
+					flushBuffer();
+			}
+		});
+	}
+
+	/// <summary>
+	/// Forwards buffered bytes and flushes the wrapped output stream.
+	/// </summary>
+	public void flush()
+	{
+		SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			flushBuffer();
+			outputStream.flush();
+		});
+	}
+
+	/// <summary>
+	/// Flushes buffered bytes and closes the wrapped output stream.
+	/// </summary>
+	public void close()
+	{
+		SequentialExecutions.execute(this, () =>
+		{
+			if(isClosed)
+				return;
+			try
+			{
+				flush();
+			}
+			finally
+			{
+				try
+				{
+					outputStream.close();
+				}
+				finally
+				{
+					closed = true;
+				}
+			}
+		});
+	}
+
+	private void flushBuffer()
+	{
+		if(bufferSize == 0)
+			return;
+		outputStream.write(buffer, 0, bufferSize);
+		bufferSize = 0;
+	}
+
+	private void ensureOpen()
+	{
+		if(isClosed)
+			throw new ObjectDisposedException(GetType().Name);
+	}
+}
+
+/// <summary>
+/// Adds a configurable read-ahead buffer in front of an input stream.
+/// </summary>
+public class InputBufferStream: InputStream
+{
+	private readonly byte[] buffer;
+	private int readPosition;
+	private int bufferSize;
+	private bool endOfStream;
+	private bool closed;
+
+	/// <summary>
+	/// Gets the wrapped input stream.
+	/// </summary>
+	protected readonly InputStream inputStream;
+
+	/// <summary>
+	/// Creates a buffered input stream over the specified stream.
+	/// </summary>
+	/// <param name="inputStream">The source of bytes.</param>
+	public InputBufferStream(InputStream inputStream)
+		: this(inputStream, Stream.defaultBufferSize) { }
+
+	/// <summary>
+	/// Creates a buffered input stream over the specified stream with a custom buffer capacity.
+	/// </summary>
+	/// <param name="inputStream">The source of bytes.</param>
+	/// <param name="bufferSize">The capacity of the additional buffer in bytes.</param>
+	public InputBufferStream(InputStream inputStream, int bufferSize)
+	{
+		this.inputStream = inputStream
+			?? throw new ArgumentNullException(nameof(inputStream));
+		if(bufferSize <= 0)
+			throw new ArgumentOutOfRangeException(nameof(bufferSize), "Buffer size must be greater than zero.");
+		buffer = new byte[bufferSize];
+		SequentialExecutions.associateWith(this, inputStream);
+	}
+
+	/// <summary>
+	/// Gets whether this stream or its wrapped input stream has been closed.
+	/// </summary>
+	public bool isClosed
+		=> SequentialExecutions.execute(this, () => closed || inputStream.isClosed);
+
+	/// <summary>
+	/// Reads buffered bytes, filling the buffer from the wrapped stream when needed.
+	/// </summary>
+	/// <param name="destination">The destination byte array.</param>
+	/// <param name="offset">The zero-based index at which to place the first byte read.</param>
+	/// <param name="count">The maximum number of bytes to read.</param>
+	/// <returns>The number of bytes read, zero for a zero-length read or a temporary zero-byte read, or -1 at end of stream.</returns>
+	public int read(byte[] destination, int offset, int count)
+	{
+		return SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			ArgumentNullException.ThrowIfNull(destination);
+			ArgumentOutOfRangeException.ThrowIfNegative(offset);
+			ArgumentOutOfRangeException.ThrowIfNegative(count);
+			if(offset > destination.Length - count)
+				throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the destination array.");
+			if(count == 0)
+				return 0;
+
+			if(readPosition == bufferSize)
+			{
+				if(endOfStream)
+					return -1;
+				readPosition = 0;
+				bufferSize = inputStream.read(buffer, 0, buffer.Length);
+				if(bufferSize < 0)
+				{
+					bufferSize = 0;
+					endOfStream = true;
+					return -1;
+				}
+				if(bufferSize == 0)
+					return 0;
+			}
+
+			int bytesRead = Math.Min(count, bufferSize - readPosition);
+			Array.Copy(buffer, readPosition, destination, offset, bytesRead);
+			readPosition += bytesRead;
+			return bytesRead;
+		});
+	}
+
+	internal void prepareForWrite()
+	{
+		SequentialExecutions.execute(this, () =>
+		{
+			if(inputStream is not DirectionalSeekableStream seekableStream)
+				return;
+
+			int unreadBytes = bufferSize - readPosition;
+			if(unreadBytes > 0)
+				seekableStream.readPosition -= unreadBytes;
+			readPosition = 0;
+			bufferSize = 0;
+			endOfStream = false;
+		});
+	}
+
+	/// <summary>
+	/// Closes the wrapped input stream.
+	/// </summary>
+	public void close()
+	{
+		SequentialExecutions.execute(this, () =>
+		{
+			if(closed)
+				return;
+			try
+			{
+				inputStream.close();
+			}
+			finally
+			{
+				closed = true;
+			}
+		});
+	}
+
+	private void ensureOpen()
+	{
+		if(isClosed)
+			throw new ObjectDisposedException(GetType().Name);
+	}
+}
+
+/// <summary>
+/// Adds independent read and write buffers to a hybrid stream.
+/// </summary>
+public class HybridBufferStream:
+	HybridStream<OutputStream, InputStream>
+{
+	private readonly OutputBufferStream outputBufferStream;
+	private readonly InputBufferStream inputBufferStream;
+
+	/// <summary>
+	/// Creates a hybrid stream with separate buffers for its output and input streams.
+	/// </summary>
+	/// <param name="outputStream">The destination for written bytes.</param>
+	/// <param name="inputStream">The source of read bytes.</param>
+	public HybridBufferStream(OutputStream outputStream, InputStream inputStream)
+		: this(outputStream, inputStream, Stream.defaultBufferSize) { }
+
+	/// <summary>
+	/// Creates a hybrid stream with separate buffers of the specified capacity.
+	/// </summary>
+	/// <param name="outputStream">The destination for written bytes.</param>
+	/// <param name="inputStream">The source for read bytes.</param>
+	/// <param name="bufferSize">The capacity in bytes of each additional buffer.</param>
+	public HybridBufferStream(OutputStream outputStream, InputStream inputStream, int bufferSize)
+		: base(outputStream, inputStream)
+	{
+		outputBufferStream = new OutputBufferStream(outputStream, bufferSize);
+		inputBufferStream = new InputBufferStream(inputStream, bufferSize);
+	}
+
+	/// <summary>
+	/// Writes bytes through the additional output buffer.
+	/// </summary>
+	/// <param name="data">The byte array containing the data.</param>
+	/// <param name="offset">The zero-based index of the first byte to write.</param>
+	/// <param name="count">The number of bytes to write.</param>
+	public override void write(byte[] data, int offset, int count)
+	{
+		SequentialExecutions.execute(this, () =>
+		{
+			outputBufferStream.write(data, offset, count);
+			if(count > 0)
+				inputBufferStream.prepareForWrite();
+		});
+	}
+
+	/// <summary>
+	/// Flushes the additional output buffer and its wrapped stream.
+	/// </summary>
+	public override void flush()
+		=> SequentialExecutions.execute(this, outputBufferStream.flush);
+
+	/// <summary>
+	/// Reads bytes through the additional input buffer.
+	/// </summary>
+	/// <param name="destination">The destination byte array.</param>
+	/// <param name="offset">The zero-based index at which to place the first byte read.</param>
+	/// <param name="count">The maximum number of bytes to read.</param>
+	/// <returns>The number of bytes read, or a negative value when the stream has ended.</returns>
+	public override int read(byte[] destination, int offset, int count)
+	{
+		return SequentialExecutions.execute(this, () =>
+		{
+			ArgumentNullException.ThrowIfNull(destination);
+			ArgumentOutOfRangeException.ThrowIfNegative(offset);
+			ArgumentOutOfRangeException.ThrowIfNegative(count);
+			if(offset > destination.Length - count)
+				throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the destination array.");
+			if(count == 0)
+				return 0;
+			outputBufferStream.flush();
+			return inputBufferStream.read(destination, offset, count);
+		});
+	}
+
+	/// <summary>
+	/// Flushes pending output and closes the wrapped streams.
+	/// </summary>
+	public override void close()
+	{
+		SequentialExecutions.execute(this, () =>
+		{
+			if(isClosed)
+				return;
+			try
+			{
+				outputBufferStream.flush();
+			}
+			finally
+			{
+				base.close();
+			}
+		});
+	}
+}
+
+/// <summary>
+/// Adds read and write buffers around one stream that supports both directions.
+/// </summary>
+public class UnifiedHybridBufferStream: HybridBufferStream
+{
+	/// <summary>
+	/// Creates a unified hybrid stream with additional read and write buffers.
+	/// </summary>
+	/// <param name="stream">The wrapped bidirectional stream.</param>
+	public UnifiedHybridBufferStream(Stream stream)
+		: this(stream, Stream.defaultBufferSize) { }
+
+	/// <summary>
+	/// Creates a unified hybrid stream with additional buffers of the specified capacity.
+	/// </summary>
+	/// <param name="stream">The wrapped bidirectional stream.</param>
+	/// <param name="bufferSize">The capacity in bytes of each additional buffer.</param>
+	public UnifiedHybridBufferStream(Stream stream, int bufferSize)
+		: base(requireOutputStream(stream), requireInputStream(stream), bufferSize) { }
+
+	private static OutputStream requireOutputStream(Stream stream)
+	{
+		ArgumentNullException.ThrowIfNull(stream);
+		return stream is OutputStream outputStream
+			? outputStream
+			: throw new ArgumentException("The stream must support output.", nameof(stream));
+	}
+
+	private static InputStream requireInputStream(Stream stream)
+	{
+		ArgumentNullException.ThrowIfNull(stream);
+		return stream is InputStream inputStream
+			? inputStream
+			: throw new ArgumentException("The stream must support input.", nameof(stream));
+	}
+}
+
+/// <summary>
+/// Provides extension methods for adding input and output buffers to streams.
+/// </summary>
+public static class BufferStreams
+{
+	/// <summary>Wraps this stream in a buffer matching its input and output capabilities.</summary>
+	/// <param name="instance">The output stream, input stream, or duplex stream to wrap.</param>
+	/// <returns>An output, input, or unified hybrid buffered stream.</returns>
+	public static Stream asBufferStream(this Stream instance)
+		=> asBufferStream(instance, Stream.defaultBufferSize);
+
+	/// <summary>Wraps this stream in buffers matching its input and output capabilities.</summary>
+	/// <param name="instance">The output stream, input stream, or duplex stream to wrap.</param>
+	/// <param name="bufferSize">The capacity in bytes of each additional buffer.</param>
+	/// <returns>An output, input, or unified hybrid buffered stream.</returns>
+	public static Stream asBufferStream(this Stream instance, int bufferSize)
+	{
+		ArgumentNullException.ThrowIfNull(instance);
+		bool supportsOutput = instance is OutputStream;
+		bool supportsInput = instance is InputStream;
+		return (supportsOutput, supportsInput) switch
+		{
+			(true, true) => new UnifiedHybridBufferStream(instance, bufferSize),
+			(true, false) => new OutputBufferStream((OutputStream)instance, bufferSize),
+			(false, true) => new InputBufferStream((InputStream)instance, bufferSize),
+			_ => throw new ArgumentException("The stream must support input, output, or both.", nameof(instance))
+		};
+	}
+
+	/// <summary>Wraps this output stream in an additional write buffer.</summary>
+	/// <param name="instance">The output stream to wrap.</param>
+	public static OutputBufferStream asOutputBufferStream(this OutputStream instance)
+		=> new OutputBufferStream(instance);
+
+	/// <summary>Wraps this output stream in an additional write buffer.</summary>
+	/// <param name="instance">The output stream to wrap.</param>
+	/// <param name="bufferSize">The buffer capacity in bytes.</param>
+	public static OutputBufferStream asOutputBufferStream(this OutputStream instance, int bufferSize)
+		=> new OutputBufferStream(instance, bufferSize);
+
+	/// <summary>Wraps this input stream in an additional read-ahead buffer.</summary>
+	/// <param name="instance">The input stream to wrap.</param>
+	public static InputBufferStream asInputBufferStream(this InputStream instance)
+		=> new InputBufferStream(instance);
+
+	/// <summary>Wraps this input stream in an additional read-ahead buffer.</summary>
+	/// <param name="instance">The input stream to wrap.</param>
+	/// <param name="bufferSize">The buffer capacity in bytes.</param>
+	public static InputBufferStream asInputBufferStream(this InputStream instance, int bufferSize)
+		=> new InputBufferStream(instance, bufferSize);
+
+	/// <summary>Wraps separate input and output streams in a hybrid buffered stream.</summary>
+	/// <param name="outputStream">The destination for written bytes.</param>
+	/// <param name="inputStream">The source for read bytes.</param>
+	public static HybridBufferStream asHybridBufferStream(this OutputStream outputStream, InputStream inputStream)
+		=> new HybridBufferStream(outputStream, inputStream);
+
+	/// <summary>Wraps separate input and output streams in a hybrid buffered stream.</summary>
+	/// <param name="outputStream">The destination for written bytes.</param>
+	/// <param name="inputStream">The source for read bytes.</param>
+	/// <param name="bufferSize">The capacity in bytes of each additional buffer.</param>
+	public static HybridBufferStream asHybridBufferStream(this OutputStream outputStream, InputStream inputStream, int bufferSize)
+		=> new HybridBufferStream(outputStream, inputStream, bufferSize);
+
+	/// <summary>Wraps a bidirectional stream in an additional input and output buffer.</summary>
+	/// <param name="instance">The stream to wrap.</param>
+	public static UnifiedHybridBufferStream asUnifiedHybridBufferStream(this Stream instance)
+		=> new UnifiedHybridBufferStream(instance);
+
+	/// <summary>Wraps a bidirectional stream in an additional input and output buffer.</summary>
+	/// <param name="instance">The stream to wrap.</param>
+	/// <param name="bufferSize">The capacity in bytes of each additional buffer.</param>
+	public static UnifiedHybridBufferStream asUnifiedHybridBufferStream(this Stream instance, int bufferSize)
+		=> new UnifiedHybridBufferStream(instance, bufferSize);
 }
