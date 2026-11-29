@@ -1,12 +1,13 @@
 ﻿using hive.data;
 using hive.io;
+using hive.io.filesystem;
+using FileStream = hive.io.FileStream;
 
-StringStream ss = new StringStream();
-ByteStream bs = new ByteStream(parentOutput: ss);
-ByteStream b0 = new ByteStream(bs);
-StringStream stringStream = new StringStream(parentOutput: b0);
-Console.WriteLine(bs.size);
-stringStream.write(new string("ALARIC!"));
-string data = ss.asLogString;
-Console.WriteLine(data);
-Console.WriteLine(bs.size);
+Entry file = new Entry("test.txt");
+FileStream stream = new FileStream(file);
+using(DataStream ds = new DataStream(stream))
+{
+	ds.writeString("ALARIC!");
+	ds.flush();
+}
+Console.WriteLine(file.absolutePath);
