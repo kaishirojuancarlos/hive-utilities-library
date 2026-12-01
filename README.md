@@ -8,6 +8,7 @@ Hive Utilities Library is a C# utility library targeting .NET 10. Its current fo
 - In-memory `ByteStream` and `StringStream` implementations with optional parent streams.[^junie-streams]
 - `DataStream` for primitive and string serialization, with `DataStreamReadable` and `DataStreamWritable` contracts for custom types.
 - `ObjectStream` for length-prefixed object serialization using CBOR by default or a selected engine.[^junie-serialization]
+- Cryptographic engines for AES-GCM, ChaCha20-Poly1305, legacy Blowfish, and sequential encryption pipelines.[^junie-crypto]
 - `PrintStream` for encoded text input and output; UTF-8 is the default encoding.
 - `Entry`, `FileStream`, and snapshot-based `DirectoryStream` APIs in `hive.io.filesystem` and `hive.io`.[^junie-filesystem]
 - Optional input, output, and duplex buffer wrappers.
@@ -83,6 +84,10 @@ MyType restored = objects.readObject<MyType>();
 
 `ByteArrayCapableEngine<T>` and `StringCapableEngine<T>` extend `Engine<T>` with explicit byte-array and string serialization mappings. `ObjectStream` is non-generic because it frames byte arrays; choose a compatible engine per `writeObject`/`readObject` call, or supply `defaultEngine` to its constructor or `asObjectStream()` for calls without an explicit engine. It supports native `byte[]` engines, `ByteArrayCapableEngine<T>`, serialized data types implementing `ConvertibleTo<byte[]>` or `ConvertibleFrom<byte[]>`, and string-capable engines. Without a custom engine, it defaults to CBOR. The shortcut also accepts optional encoding and maximum-payload-size arguments. `CborEngine` implements the byte-array mapping by delegating to its native byte-array methods.
 
+## Cryptography
+
+`AesCryptographicEngine` uses AES-GCM and `ChaCha20Poly1305CryptographicEngine` uses ChaCha20-Poly1305; both generate a fresh nonce and authentication tag per payload. `BlowfishCryptographicEngine` is deprecated and retained for compatibility/testing; it uses CBC with an HMAC-SHA-256 authentication tag. `SequentialCryptographicEngine` encrypts in the listed order and decrypts in reverse, including nested pipelines. `TitanCryptographicEngine` applies AES-GCM, then ChaCha20-Poly1305, then AES-GCM, with independent keys derived for each stage. Cryptographic engines can also be supplied to `ObjectStream`, where objects are encoded as CBOR before encryption. Supply securely generated key material and protect it appropriately. Combining authenticated ciphers adds overhead and does not replace sound key management; AES-GCM alone is generally sufficient for new applications.
+
 ## Sandbox
 
 The `sandbox` project is a small executable used for manual experimentation. Run it with:
@@ -104,3 +109,4 @@ This project is distributed under the Mozilla Public License 2.0. See [LICENSE](
 [^junie-streams]: Junie assisted with stream APIs and their checks.
 [^junie-serialization]: Junie assisted with serialization and conversion APIs.
 [^junie-filesystem]: Junie assisted with filesystem entry APIs.
+[^junie-crypto]: Junie assisted with cryptographic engine APIs and checks.
