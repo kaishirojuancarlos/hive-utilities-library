@@ -115,6 +115,140 @@ public interface InputStream: Stream
 }
 
 /// <summary>
+/// Exposes only output operations for a stream that supports output.
+/// </summary>
+public sealed class OutputStreamWrapper: OutputStream
+{
+	private readonly OutputStream outputStream;
+	private bool closed;
+
+	/// <summary>
+	/// Creates an output-only facade over a stream that supports output.
+	/// </summary>
+	/// <param name="stream">The stream whose output capability is exposed.</param>
+	/// <exception cref="ArgumentException"><paramref name="stream"/> does not support output.</exception>
+	public OutputStreamWrapper(Stream stream)
+	{
+		ArgumentNullException.ThrowIfNull(stream);
+		outputStream = stream as OutputStream
+			?? throw new ArgumentException("The stream must support output.", nameof(stream));
+		SequentialExecutions.associateWith(this, outputStream);
+	}
+
+	/// <inheritdoc />
+	public bool isClosed
+		=> SequentialExecutions.execute(this, () => closed || outputStream.isClosed);
+
+	/// <inheritdoc />
+	public void write(byte[] data, int offset, int count)
+	{
+		SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			outputStream.write(data, offset, count);
+		});
+	}
+
+	/// <inheritdoc />
+	public void flush()
+	{
+		SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			outputStream.flush();
+		});
+	}
+
+	/// <summary>
+	/// Closes the wrapped stream.
+	/// </summary>
+	public void close()
+	{
+		SequentialExecutions.execute(this, () =>
+		{
+			if(isClosed)
+				return;
+			try
+			{
+				outputStream.close();
+			}
+			finally
+			{
+				closed = true;
+			}
+		});
+	}
+
+	private void ensureOpen()
+	{
+		if(isClosed)
+			throw new ObjectDisposedException(GetType().Name);
+	}
+}
+
+/// <summary>
+/// Exposes only input operations for a stream that supports input.
+/// </summary>
+public sealed class InputStreamWrapper: InputStream
+{
+	private readonly InputStream inputStream;
+	private bool closed;
+
+	/// <summary>
+	/// Creates an input-only facade over a stream that supports input.
+	/// </summary>
+	/// <param name="stream">The stream whose input capability is exposed.</param>
+	/// <exception cref="ArgumentException"><paramref name="stream"/> does not support input.</exception>
+	public InputStreamWrapper(Stream stream)
+	{
+		ArgumentNullException.ThrowIfNull(stream);
+		inputStream = stream as InputStream
+			?? throw new ArgumentException("The stream must support input.", nameof(stream));
+		SequentialExecutions.associateWith(this, inputStream);
+	}
+
+	/// <inheritdoc />
+	public bool isClosed
+		=> SequentialExecutions.execute(this, () => closed || inputStream.isClosed);
+
+	/// <inheritdoc />
+	public int read(byte[] buffer, int offset, int count)
+	{
+		return SequentialExecutions.execute(this, () =>
+		{
+			ensureOpen();
+			return inputStream.read(buffer, offset, count);
+		});
+	}
+
+	/// <summary>
+	/// Closes the wrapped stream.
+	/// </summary>
+	public void close()
+	{
+		SequentialExecutions.execute(this, () =>
+		{
+			if(isClosed)
+				return;
+			try
+			{
+				inputStream.close();
+			}
+			finally
+			{
+				closed = true;
+			}
+		});
+	}
+
+	private void ensureOpen()
+	{
+		if(isClosed)
+			throw new ObjectDisposedException(GetType().Name);
+	}
+}
+
+/// <summary>
 /// Combines an output stream and an input stream into a single stream facade.
 /// </summary>
 /// <typeparam name="OutputStreamType">The concrete output stream type.</typeparam>

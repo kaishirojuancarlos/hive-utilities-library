@@ -4,14 +4,15 @@ Hive Utilities Library is a C# utility library targeting .NET 10. Its current fo
 
 ## Features
 
-- Stream contracts for input, output, duplex, and seekable streams in `hive.io.core`.
-- In-memory `ByteStream` and `StringStream` implementations with optional parent streams.
+- Stream contracts for input, output, duplex, and seekable streams in `hive.io.core`.[^junie-streams]
+- In-memory `ByteStream` and `StringStream` implementations with optional parent streams.[^junie-streams]
 - `DataStream` for primitive and string serialization, with `DataStreamReadable` and `DataStreamWritable` contracts for custom types.
+- `ObjectStream` for length-prefixed object serialization using CBOR by default or a selected engine.[^junie-serialization]
 - `PrintStream` for encoded text input and output; UTF-8 is the default encoding.
-- `Entry`, `FileStream`, and snapshot-based `DirectoryStream` APIs in `hive.io.filesystem` and `hive.io`.
+- `Entry`, `FileStream`, and snapshot-based `DirectoryStream` APIs in `hive.io.filesystem` and `hive.io`.[^junie-filesystem]
 - Optional input, output, and duplex buffer wrappers.
-- FIFO sequential execution utilities in `hive.execution`.
-- Conversion helpers and text constants in `hive.data`.
+- FIFO sequential execution utilities in `hive.execution`.[^junie-streams]
+- Conversion helpers and text constants in `hive.data`.[^junie-serialization]
 
 ## Requirements
 
@@ -58,10 +59,29 @@ Console.WriteLine(data.readString());
 
 - `DataStream` provides typed read/write helpers for supported primitive values, `DateTime`, and strings. Custom types can implement `DataStreamWritable`, `DataStreamReadable`, or both through `DataStreamReadableWritable`.
 - `PrintStream.print()` writes text without a line ending; `printIn()` appends the platform newline. Both use the stream's default encoding unless one is supplied.
-- `FileAccessMode.Default` opens an existing file or creates it if missing, with read and write access. `Append` writes at the end; `AppendWithNewline` additionally prefixes the first non-empty write with a newline when the file is non-empty.
+- `EntryAccessMode.Default` is `Open | Create | Read`; it creates a missing file or truncates an existing file as soon as it is opened, and permits both reading and writing. `new FileStream(...)` and `.asFileStream()` use the same default. `CreateNew` can be combined with `Open` to defer truncation until the first non-empty write, while `Append`, `AppendWithNewline`, `AppendWithPriorNewline`, and `AppendPositionReset` provide distinct non-truncating write positions.
+- `Entry.listChildren()`, `listFiles()`, and `listDirectories()` enumerate immediate children and accept optional predicates to filter the returned entries.
 - `DirectoryStream` exposes a snapshot of a directory's immediate child paths; it does not stream the contents of those files or track later directory changes.
 - The buffer stream types add their own read-ahead and/or write buffering around an existing stream. They are opt-in wrappers; buffer behavior otherwise depends on the concrete stream implementation.
 - Built-in stream implementations and wrappers serialize operations through shared sequential queues, so an operation waits for earlier work on the associated streams.
+
+## Object serialization
+
+`ObjectStream` writes each serialized object as a length-prefixed byte payload. Its no-engine overloads use CBOR; an `Engine<byte[]>` can be passed directly because its native representation already matches the stream. For example, with an application-defined type implementing `Serialisable<T>` and `Deserialisable<T>`:
+
+```csharp
+using hive.io;
+using hive.io.conversion;
+
+using ByteStream memory = new();
+ObjectStream objects = memory.asObjectStream(maximumObjectSize: 1_048_576);
+
+objects.writeObject(value); // CBOR by default
+objects.flush();
+MyType restored = objects.readObject<MyType>();
+```
+
+`ByteArrayCapableEngine<T>` and `StringCapableEngine<T>` extend `Engine<T>` with explicit byte-array and string serialization mappings. `ObjectStream` is non-generic because it frames byte arrays; choose a compatible engine per `writeObject`/`readObject` call, or supply `defaultEngine` to its constructor or `asObjectStream()` for calls without an explicit engine. It supports native `byte[]` engines, `ByteArrayCapableEngine<T>`, serialized data types implementing `ConvertibleTo<byte[]>` or `ConvertibleFrom<byte[]>`, and string-capable engines. Without a custom engine, it defaults to CBOR. The shortcut also accepts optional encoding and maximum-payload-size arguments. `CborEngine` implements the byte-array mapping by delegating to its native byte-array methods.
 
 ## Sandbox
 
@@ -71,8 +91,16 @@ The `sandbox` project is a small executable used for manual experimentation. Run
 dotnet run --project sandbox/sandbox.csproj
 ```
 
-The current sandbox program writes to `test.txt` using append mode, so repeated runs add more data to that file.
+The current sandbox program opens `test.txt` through `.asFileStream()` with the default access mode. A missing file is created; an existing file is truncated when opened, so repeated runs replace its contents rather than append.
+
+## Development acknowledgement
+
+JetBrains Junie was used during development of this software; the footnotes above briefly identify the areas where it assisted.
 
 ## License
 
 This project is distributed under the Mozilla Public License 2.0. See [LICENSE](LICENSE) for the full text.
+
+[^junie-streams]: Junie assisted with stream APIs and their checks.
+[^junie-serialization]: Junie assisted with serialization and conversion APIs.
+[^junie-filesystem]: Junie assisted with filesystem entry APIs.

@@ -18,6 +18,28 @@ public interface ConvertibleTo<Type>
 }
 
 /// <summary>
+/// Defines a conversion from a source value to the implementing type.
+/// </summary>
+/// <typeparam name="Type">The source type supported by the conversion.</typeparam>
+public interface ConvertibleFrom<Type>
+{
+	/// <summary>
+	/// Creates a value of the implementing type from a supported source value.
+	/// </summary>
+	/// <param name="data">The value to convert from.</param>
+	/// <returns>The converted value.</returns>
+	static abstract object convertFrom(Type data);
+}
+
+/// <summary>
+/// Defines conversions both to and from the same supported type.
+/// </summary>
+/// <typeparam name="Type">The type supported by both conversions.</typeparam>
+public interface ConvertibleToAndFrom<Type>: ConvertibleTo<Type>, ConvertibleFrom<Type>
+{
+}
+
+/// <summary>
 /// Provides extension properties for common data conversions and logging representations.
 /// </summary>
 public static class Conversions

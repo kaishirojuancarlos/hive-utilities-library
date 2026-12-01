@@ -1297,43 +1297,33 @@ public interface EntryStream: OutputStream, InputStream
 }
 
 /// <summary>
-/// Specifies file creation behavior and the operations permitted on a file stream.
+/// Specifies entry creation behavior and the operations permitted on file and directory streams.
 /// </summary>
 [Flags]
-public enum FileAccessMode
+public enum EntryAccessMode
 {
-    /// <summary>No file operation or access is permitted.</summary>
+    /// <summary>No operation or access is permitted.</summary>
     None = 0,
-    /// <summary>Open an existing file.</summary>
+    /// <summary>Open an existing entry.</summary>
     Open = 1,
-    /// <summary>Create a file; when combined with <see cref="Open"/>, create it only if it does not exist.</summary>
+    /// <summary>Create an entry if missing and truncate an existing file immediately when opened.</summary>
     Create = 2,
-    /// <summary>Append writes directly to the end of the file without adding a newline, creating it if needed; this takes precedence over <see cref="Open"/>.</summary>
+    /// <summary>Append writes at the end of the file without adding a newline; creates the file if missing.</summary>
     Append = 4,
-    /// <summary>Permit reading the file.</summary>
+    /// <summary>Permit reading the entry.</summary>
     Read = 8,
-    /// <summary>Permit writing the file.</summary>
+    /// <summary>Permit writing the entry.</summary>
     Write = 16,
-    /// <summary>Append writes to the end of the file, prefixing the first non-empty write with the UTF-8 encoded platform newline when the file is non-empty.</summary>
-    AppendWithNewline = 32,
-    /// <summary>Open or create the file and permit reading and writing.</summary>
-    Default = Open | Create | Read | Write
-}
-
-/// <summary>
-/// Specifies access to a directory snapshot stream.
-/// </summary>
-[Flags]
-public enum DirectoryAccessMode
-{
-    /// <summary>No directory operation or access is permitted.</summary>
-    None = 0,
-    /// <summary>Permit reading the directory's child-path snapshot.</summary>
-    Read = 1,
-    /// <summary>Request write access. Directory snapshot streams do not support writing.</summary>
-    Write = 2,
-    /// <summary>Permit reading the directory's child-path snapshot.</summary>
-    Default = Read
+    /// <summary>Create a file only if missing. With <see cref="Open"/>, an existing file is preserved until the first non-empty write.</summary>
+    CreateNew = 32,
+    /// <summary>Append at the end, prefixing the first non-empty write with a newline when the file is non-empty.</summary>
+    AppendWithNewline = 64,
+    /// <summary>Append at the end and place a newline in a non-empty file immediately when the stream is opened.</summary>
+    AppendWithPriorNewline = 128,
+    /// <summary>Open or create without truncating, but start writing at position zero and preserve unwritten trailing data.</summary>
+    AppendPositionReset = 256,
+    /// <summary>Open or create and permit reading; existing files are truncated when the stream opens.</summary>
+    Default = Open | Create | Read
 }
 
 /// <summary>
@@ -1360,10 +1350,11 @@ public enum FileShareMode
 public sealed class FileStream: EntryStream, DirectionalSeekableStream
 {
     private readonly SystemFileStream stream;
-    private readonly FileAccessMode accessMode;
+    private readonly EntryAccessMode accessMode;
     private long inputPosition;
     private long outputPosition;
     private bool appendWithNewlineHandled;
+    private bool truncateOnFirstWrite;
     private bool closed;
 
     /// <summary>
@@ -1373,7 +1364,7 @@ public sealed class FileStream: EntryStream, DirectionalSeekableStream
     /// <param name="accessMode">The file creation behavior and permitted operations.</param>
     /// <param name="share">The sharing permissions for other file handles.</param>
     /// <exception cref="ArgumentException">The entry already refers to a directory.</exception>
-    public FileStream(Entry entry, FileAccessMode accessMode = FileAccessMode.Default, FileShareMode share = FileShareMode.None)
+    public FileStream(Entry entry, EntryAccessMode accessMode = EntryAccessMode.Default, FileShareMode share = FileShareMode.None)
         : this(entry, accessMode, share, Stream.defaultBufferSize) { }
 
     /// <summary>
@@ -1384,7 +1375,7 @@ public sealed class FileStream: EntryStream, DirectionalSeekableStream
     /// <exception cref="ArgumentException">The entry already refers to a directory.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="bufferSize"/> is not positive.</exception>
     public FileStream(Entry entry, int bufferSize)
-        : this(entry, FileAccessMode.Default, FileShareMode.None, bufferSize) { }
+        : this(entry, EntryAccessMode.Default, FileShareMode.None, bufferSize) { }
 
     /// <summary>
     /// Opens the file represented by the specified entry with a custom buffer size and access mode.
@@ -1392,7 +1383,7 @@ public sealed class FileStream: EntryStream, DirectionalSeekableStream
     /// <param name="entry">The entry identifying the file.</param>
     /// <param name="accessMode">The file creation behavior and permitted operations.</param>
     /// <param name="bufferSize">The size, in bytes, of the file stream's buffer.</param>
-    public FileStream(Entry entry, FileAccessMode accessMode, int bufferSize)
+    public FileStream(Entry entry, EntryAccessMode accessMode, int bufferSize)
         : this(entry, accessMode, FileShareMode.None, bufferSize) { }
 
     /// <summary>
@@ -1402,7 +1393,7 @@ public sealed class FileStream: EntryStream, DirectionalSeekableStream
     /// <param name="accessMode">The file creation behavior and permitted operations.</param>
     /// <param name="share">The sharing permissions for other file handles.</param>
     /// <param name="bufferSize">The size, in bytes, of the file stream's buffer.</param>
-    public FileStream(Entry entry, FileAccessMode accessMode, FileShareMode share, int bufferSize)
+    public FileStream(Entry entry, EntryAccessMode accessMode, FileShareMode share, int bufferSize)
     {
         ArgumentNullException.ThrowIfNull(entry);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bufferSize);
@@ -1411,8 +1402,23 @@ public sealed class FileStream: EntryStream, DirectionalSeekableStream
         this.entry = entry;
         this.accessMode = accessMode;
         stream = openFile(entry.path, accessMode, share, bufferSize);
-        inputPosition = stream.Position;
-        outputPosition = (accessMode & (FileAccessMode.Append | FileAccessMode.AppendWithNewline)) != 0 ? stream.Length : stream.Position;
+        inputPosition = 0;
+        bool append = (accessMode & (EntryAccessMode.Append | EntryAccessMode.AppendWithNewline | EntryAccessMode.AppendWithPriorNewline)) != 0;
+        outputPosition = append ? stream.Length : 0;
+        truncateOnFirstWrite = (accessMode & (EntryAccessMode.Open | EntryAccessMode.CreateNew))
+            == (EntryAccessMode.Open | EntryAccessMode.CreateNew);
+        if((accessMode & EntryAccessMode.AppendWithPriorNewline) != 0)
+        {
+            appendWithNewlineHandled = true;
+            if(stream.Length > 0)
+            {
+                stream.Position = stream.Length;
+                byte[] newline = Encoding.UTF8.GetBytes(Environment.NewLine);
+                stream.Write(newline, 0, newline.Length);
+                stream.Flush();
+                outputPosition = stream.Position;
+            }
+        }
     }
 
     /// <summary>
@@ -1429,7 +1435,7 @@ public sealed class FileStream: EntryStream, DirectionalSeekableStream
     /// <param name="path">The path identifying the file.</param>
     /// <param name="accessMode">The file creation behavior and permitted operations.</param>
     /// <param name="share">The sharing permissions for other file handles.</param>
-    public FileStream(string path, FileAccessMode accessMode = FileAccessMode.Default, FileShareMode share = FileShareMode.None)
+    public FileStream(string path, EntryAccessMode accessMode = EntryAccessMode.Default, FileShareMode share = FileShareMode.None)
         : this(new Entry(path), accessMode, share) { }
 
     /// <summary>
@@ -1438,7 +1444,7 @@ public sealed class FileStream: EntryStream, DirectionalSeekableStream
     /// <param name="path">The path identifying the file.</param>
     /// <param name="accessMode">The file creation behavior and permitted operations.</param>
     /// <param name="bufferSize">The size, in bytes, of the file stream's buffer.</param>
-    public FileStream(string path, FileAccessMode accessMode, int bufferSize)
+    public FileStream(string path, EntryAccessMode accessMode, int bufferSize)
         : this(new Entry(path), accessMode, bufferSize) { }
 
     /// <summary>
@@ -1448,7 +1454,7 @@ public sealed class FileStream: EntryStream, DirectionalSeekableStream
     /// <param name="accessMode">The file creation behavior and permitted operations.</param>
     /// <param name="share">The sharing permissions for other file handles.</param>
     /// <param name="bufferSize">The size, in bytes, of the file stream's buffer.</param>
-    public FileStream(string path, FileAccessMode accessMode, FileShareMode share, int bufferSize)
+    public FileStream(string path, EntryAccessMode accessMode, FileShareMode share, int bufferSize)
         : this(new Entry(path), accessMode, share, bufferSize) { }
 
     /// <inheritdoc />
@@ -1543,14 +1549,21 @@ public sealed class FileStream: EntryStream, DirectionalSeekableStream
             ArgumentOutOfRangeException.ThrowIfNegative(count);
             if(offset > data.Length - count)
                 throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the data array.");
-            if((accessMode & (FileAccessMode.Write | FileAccessMode.Append | FileAccessMode.AppendWithNewline)) == 0 || !stream.CanWrite)
+            if((accessMode & (EntryAccessMode.Write | EntryAccessMode.Create | EntryAccessMode.CreateNew | EntryAccessMode.Append | EntryAccessMode.AppendWithNewline | EntryAccessMode.AppendWithPriorNewline | EntryAccessMode.AppendPositionReset)) == 0 || !stream.CanWrite)
                 throw new NotSupportedException("The file stream does not support writing.");
-            bool append = (accessMode & (FileAccessMode.Append | FileAccessMode.AppendWithNewline)) != 0;
+            bool append = (accessMode & (EntryAccessMode.Append | EntryAccessMode.AppendWithNewline | EntryAccessMode.AppendWithPriorNewline)) != 0;
+            if(count > 0 && truncateOnFirstWrite)
+            {
+                stream.SetLength(0);
+                inputPosition = 0;
+                outputPosition = 0;
+                truncateOnFirstWrite = false;
+            }
             if(append)
                 stream.Position = stream.Length;
             else
                 stream.Position = outputPosition;
-            if(count > 0 && !appendWithNewlineHandled && (accessMode & FileAccessMode.AppendWithNewline) != 0)
+            if(count > 0 && !appendWithNewlineHandled && (accessMode & EntryAccessMode.AppendWithNewline) != 0)
             {
                 if(stream.Length > 0)
                 {
@@ -1587,7 +1600,7 @@ public sealed class FileStream: EntryStream, DirectionalSeekableStream
                 throw new ArgumentOutOfRangeException(nameof(offset), "Offset and count exceed the length of the buffer array.");
             if(count == 0)
                 return 0;
-            if((accessMode & FileAccessMode.Read) == 0 || !stream.CanRead)
+            if((accessMode & EntryAccessMode.Read) == 0 || !stream.CanRead)
                 throw new NotSupportedException("The file stream does not support reading.");
             stream.Flush();
             stream.Position = inputPosition;
@@ -1621,34 +1634,43 @@ public sealed class FileStream: EntryStream, DirectionalSeekableStream
             throw new ObjectDisposedException(nameof(FileStream));
     }
 
-    private static SystemFileStream openFile(string path, FileAccessMode accessMode, FileShareMode share, int bufferSize)
+    private static SystemFileStream openFile(string path, EntryAccessMode accessMode, FileShareMode share, int bufferSize)
     {
-        const FileAccessMode validAccessModes = FileAccessMode.Open | FileAccessMode.Create | FileAccessMode.Append | FileAccessMode.Read | FileAccessMode.Write | FileAccessMode.AppendWithNewline;
+        const EntryAccessMode validAccessModes = EntryAccessMode.Open | EntryAccessMode.Create | EntryAccessMode.Append | EntryAccessMode.Read | EntryAccessMode.Write | EntryAccessMode.CreateNew | EntryAccessMode.AppendWithNewline | EntryAccessMode.AppendWithPriorNewline | EntryAccessMode.AppendPositionReset;
         const FileShareMode validShareModes = FileShareMode.Read | FileShareMode.Write | FileShareMode.Delete | FileShareMode.Inheritable;
         if((accessMode & ~validAccessModes) != 0)
             throw new ArgumentOutOfRangeException(nameof(accessMode), accessMode, "The file access mode contains unsupported flags.");
         if((share & ~validShareModes) != 0)
             throw new ArgumentOutOfRangeException(nameof(share), share, "The file sharing mode contains unsupported flags.");
 
-        bool open = (accessMode & FileAccessMode.Open) != 0;
-        bool create = (accessMode & FileAccessMode.Create) != 0;
-        bool append = (accessMode & (FileAccessMode.Append | FileAccessMode.AppendWithNewline)) != 0;
-        bool canRead = (accessMode & FileAccessMode.Read) != 0;
-        bool canWrite = (accessMode & (FileAccessMode.Write | FileAccessMode.Append | FileAccessMode.AppendWithNewline)) != 0;
-        if(!open && !create && !append)
-            throw new ArgumentException("A file access mode must include Open, Create, or Append.", nameof(accessMode));
+        bool open = (accessMode & EntryAccessMode.Open) != 0;
+        bool create = (accessMode & EntryAccessMode.Create) != 0;
+        bool createNew = (accessMode & EntryAccessMode.CreateNew) != 0;
+        bool append = (accessMode & (EntryAccessMode.Append | EntryAccessMode.AppendWithNewline | EntryAccessMode.AppendWithPriorNewline)) != 0;
+        bool appendPositionReset = (accessMode & EntryAccessMode.AppendPositionReset) != 0;
+        bool canRead = (accessMode & EntryAccessMode.Read) != 0;
+        bool canWrite = (accessMode & (EntryAccessMode.Write | EntryAccessMode.Create | EntryAccessMode.CreateNew | EntryAccessMode.Append | EntryAccessMode.AppendWithNewline | EntryAccessMode.AppendWithPriorNewline | EntryAccessMode.AppendPositionReset)) != 0;
+        int appendModeCount = ((accessMode & EntryAccessMode.Append) != 0 ? 1 : 0)
+            + ((accessMode & EntryAccessMode.AppendWithNewline) != 0 ? 1 : 0)
+            + ((accessMode & EntryAccessMode.AppendWithPriorNewline) != 0 ? 1 : 0);
+        if(!open && !create && !createNew && !append && !appendPositionReset)
+            throw new ArgumentException("A file access mode must include Open, Create, CreateNew, or an append mode.", nameof(accessMode));
         if(!canRead && !canWrite)
-            throw new ArgumentException("A file access mode must include Read, Write, or Append.", nameof(accessMode));
-        if(create && !open && !append && !canWrite)
-            throw new ArgumentException("Creating or replacing a file requires write access.", nameof(accessMode));
+            throw new ArgumentException("A file access mode must include Read or permit writing.", nameof(accessMode));
+        if(create && createNew)
+            throw new ArgumentException("Create and CreateNew cannot be combined.", nameof(accessMode));
+        if(appendModeCount > 1 || (append && appendPositionReset))
+            throw new ArgumentException("Choose only one append mode.", nameof(accessMode));
+        if((append || appendPositionReset) && (create || createNew))
+            throw new ArgumentException("Append modes cannot be combined with Create or CreateNew.", nameof(accessMode));
 
-        System.IO.FileMode fileMode = append
+        System.IO.FileMode fileMode = append || appendPositionReset
             ? System.IO.FileMode.OpenOrCreate
-            : open && create
-                ? System.IO.FileMode.OpenOrCreate
-                : open
-                    ? System.IO.FileMode.Open
-                    : System.IO.FileMode.Create;
+            : create
+                ? System.IO.FileMode.Create
+                : createNew
+                    ? open ? System.IO.FileMode.OpenOrCreate : System.IO.FileMode.CreateNew
+                    : System.IO.FileMode.Open;
         System.IO.FileAccess fileAccess = canRead && canWrite
             ? System.IO.FileAccess.ReadWrite
             : canRead
@@ -1664,10 +1686,7 @@ public sealed class FileStream: EntryStream, DirectionalSeekableStream
         if((share & FileShareMode.Inheritable) != 0)
             fileShare |= System.IO.FileShare.Inheritable;
 
-        SystemFileStream stream = new(path, fileMode, fileAccess, fileShare, bufferSize);
-        if(append)
-            stream.Position = canRead ? 0 : stream.Length;
-        return stream;
+        return new SystemFileStream(path, fileMode, fileAccess, fileShare, bufferSize);
     }
 }
 
@@ -1686,7 +1705,7 @@ public sealed class DirectoryStream: EntryStream
     /// <param name="entry">The directory to enumerate.</param>
     /// <exception cref="DirectoryNotFoundException">The entry does not resolve to a directory.</exception>
     public DirectoryStream(Entry entry)
-        : this(entry, DirectoryAccessMode.Default, Stream.defaultBufferSize) { }
+        : this(entry, EntryAccessMode.Default, Stream.defaultBufferSize) { }
 
     /// <summary>
     /// Creates a read-only stream over the immediate child paths of a directory with a custom buffer size.
@@ -1696,42 +1715,42 @@ public sealed class DirectoryStream: EntryStream
     /// <exception cref="DirectoryNotFoundException">The entry does not resolve to a directory.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="bufferSize"/> is not positive.</exception>
     public DirectoryStream(Entry entry, int bufferSize)
-        : this(entry, DirectoryAccessMode.Default, bufferSize) { }
+        : this(entry, EntryAccessMode.Default, bufferSize) { }
 
     /// <summary>
     /// Creates a stream over the immediate child paths of a directory using the requested access mode.
     /// </summary>
     /// <param name="entry">The directory to enumerate.</param>
-    /// <param name="accessMode">The permitted directory operations.</param>
+    /// <param name="accessMode">The permitted entry operations.</param>
     /// <exception cref="DirectoryNotFoundException">The entry does not resolve to a directory.</exception>
     /// <exception cref="NotSupportedException">The requested access mode includes writing.</exception>
-    public DirectoryStream(Entry entry, DirectoryAccessMode accessMode)
+    public DirectoryStream(Entry entry, EntryAccessMode accessMode)
         : this(entry, accessMode, Stream.defaultBufferSize) { }
 
     /// <summary>
     /// Creates a stream over the immediate child paths of a directory using the requested access mode and buffer size.
     /// </summary>
     /// <param name="entry">The directory to enumerate.</param>
-    /// <param name="accessMode">The permitted directory operations.</param>
+    /// <param name="accessMode">The permitted entry operations.</param>
     /// <param name="bufferSize">The requested buffer size, which must be positive.</param>
     /// <exception cref="DirectoryNotFoundException">The entry does not resolve to a directory.</exception>
     /// <exception cref="NotSupportedException">The requested access mode includes writing.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="bufferSize"/> is not positive or the access mode contains unknown flags.</exception>
-    public DirectoryStream(Entry entry, DirectoryAccessMode accessMode, int bufferSize)
+    public DirectoryStream(Entry entry, EntryAccessMode accessMode, int bufferSize)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bufferSize);
         ArgumentNullException.ThrowIfNull(entry);
-        const DirectoryAccessMode validAccessModes = DirectoryAccessMode.Read | DirectoryAccessMode.Write;
+        const EntryAccessMode validAccessModes = EntryAccessMode.Open | EntryAccessMode.Create | EntryAccessMode.Append | EntryAccessMode.Read | EntryAccessMode.Write | EntryAccessMode.CreateNew | EntryAccessMode.AppendWithNewline | EntryAccessMode.AppendWithPriorNewline | EntryAccessMode.AppendPositionReset;
         if((accessMode & ~validAccessModes) != 0)
-            throw new ArgumentOutOfRangeException(nameof(accessMode), accessMode, "The directory access mode contains unsupported flags.");
-        if((accessMode & DirectoryAccessMode.Write) != 0)
+            throw new ArgumentOutOfRangeException(nameof(accessMode), accessMode, "The entry access mode contains unsupported flags.");
+        if((accessMode & (EntryAccessMode.Write | EntryAccessMode.Append | EntryAccessMode.AppendWithNewline | EntryAccessMode.AppendWithPriorNewline | EntryAccessMode.AppendPositionReset)) != 0)
             throw new NotSupportedException("Directory snapshot streams are read-only.");
-        if((accessMode & DirectoryAccessMode.Read) == 0)
-            throw new ArgumentException("A directory access mode must include Read.", nameof(accessMode));
+        if((accessMode & EntryAccessMode.Read) == 0)
+            throw new ArgumentException("An entry access mode must include Read.", nameof(accessMode));
         if(!entry.isADirectory)
             throw new DirectoryNotFoundException($"The entry '{entry.path}' does not refer to a directory.");
         this.entry = entry;
-        contents = Encoding.UTF8.GetBytes(string.Join(Environment.NewLine, entry.childEntries!.Select(child => child.path)));
+        contents = Encoding.UTF8.GetBytes(string.Join(Environment.NewLine, entry.listChildren()!.Select(child => child.path)));
     }
 
     /// <summary>
@@ -1753,18 +1772,18 @@ public sealed class DirectoryStream: EntryStream
     /// Creates a stream over the immediate child paths of a directory using the requested access mode.
     /// </summary>
     /// <param name="path">The path of the directory to enumerate.</param>
-    /// <param name="accessMode">The permitted directory operations.</param>
+    /// <param name="accessMode">The permitted entry operations.</param>
     /// <exception cref="NotSupportedException">The requested access mode includes writing.</exception>
-    public DirectoryStream(string path, DirectoryAccessMode accessMode) : this(new Entry(path), accessMode) { }
+    public DirectoryStream(string path, EntryAccessMode accessMode) : this(new Entry(path), accessMode) { }
 
     /// <summary>
     /// Creates a stream over the immediate child paths of a directory using the requested access mode and buffer size.
     /// </summary>
     /// <param name="path">The path of the directory to enumerate.</param>
-    /// <param name="accessMode">The permitted directory operations.</param>
+    /// <param name="accessMode">The permitted entry operations.</param>
     /// <param name="bufferSize">The requested buffer size, which must be positive.</param>
     /// <exception cref="NotSupportedException">The requested access mode includes writing.</exception>
-    public DirectoryStream(string path, DirectoryAccessMode accessMode, int bufferSize)
+    public DirectoryStream(string path, EntryAccessMode accessMode, int bufferSize)
         : this(new Entry(path), accessMode, bufferSize) { }
 
     /// <inheritdoc />
@@ -1916,57 +1935,57 @@ public static class StandardStreams
 	/// <param name="instance">The entry identifying the file.</param>
 	/// <param name="accessMode">The file creation behavior and permitted operations.</param>
 	/// <param name="share">The sharing permissions for other file handles.</param>
-	public static FileStream asFileStream(this Entry instance, FileAccessMode accessMode = FileAccessMode.Default, FileShareMode share = FileShareMode.None)
-		=> new FileStream(instance, accessMode, share);
+ public static FileStream asFileStream(this Entry instance, EntryAccessMode accessMode = EntryAccessMode.Default, FileShareMode share = FileShareMode.None)
+        => new FileStream(instance, accessMode, share);
 
 	/// <summary>Opens this entry as a file stream with a custom buffer size and default access mode.</summary>
 	/// <param name="instance">The entry identifying the file.</param>
 	/// <param name="bufferSize">The file stream buffer capacity in bytes.</param>
-	public static FileStream asFileStream(this Entry instance, int bufferSize)
-		=> new FileStream(instance, bufferSize);
+    public static FileStream asFileStream(this Entry instance, int bufferSize)
+        => new FileStream(instance, bufferSize);
 
 	/// <summary>Opens this entry as a file stream with a custom buffer size and access mode.</summary>
 	/// <param name="instance">The entry identifying the file.</param>
 	/// <param name="accessMode">The file creation behavior and permitted operations.</param>
 	/// <param name="bufferSize">The file stream buffer capacity in bytes.</param>
-	public static FileStream asFileStream(this Entry instance, FileAccessMode accessMode, int bufferSize)
-		=> new FileStream(instance, accessMode, bufferSize);
+    public static FileStream asFileStream(this Entry instance, EntryAccessMode accessMode, int bufferSize)
+        => new FileStream(instance, accessMode, bufferSize);
 
 	/// <summary>Opens this entry as a file stream with a custom buffer size, access mode, and sharing settings.</summary>
 	/// <param name="instance">The entry identifying the file.</param>
 	/// <param name="accessMode">The file creation behavior and permitted operations.</param>
 	/// <param name="share">The sharing permissions for other file handles.</param>
 	/// <param name="bufferSize">The file stream buffer capacity in bytes.</param>
-	public static FileStream asFileStream(this Entry instance, FileAccessMode accessMode, FileShareMode share, int bufferSize)
-		=> new FileStream(instance, accessMode, share, bufferSize);
+    public static FileStream asFileStream(this Entry instance, EntryAccessMode accessMode, FileShareMode share, int bufferSize)
+        => new FileStream(instance, accessMode, share, bufferSize);
 
 	/// <summary>Opens the specified path as a file stream using the requested access and sharing modes.</summary>
 	/// <param name="path">The path identifying the file.</param>
 	/// <param name="accessMode">The file creation behavior and permitted operations.</param>
 	/// <param name="share">The sharing permissions for other file handles.</param>
-	public static FileStream asFileStream(this string path, FileAccessMode accessMode = FileAccessMode.Default, FileShareMode share = FileShareMode.None)
-		=> new FileStream(path, accessMode, share);
+    public static FileStream asFileStream(this string path, EntryAccessMode accessMode = EntryAccessMode.Default, FileShareMode share = FileShareMode.None)
+        => new FileStream(path, accessMode, share);
 
 	/// <summary>Opens the specified path as a file stream with a custom buffer size and default access mode.</summary>
 	/// <param name="path">The path identifying the file.</param>
 	/// <param name="bufferSize">The file stream buffer capacity in bytes.</param>
-	public static FileStream asFileStream(this string path, int bufferSize)
-		=> new FileStream(path, bufferSize);
+    public static FileStream asFileStream(this string path, int bufferSize)
+        => new FileStream(path, bufferSize);
 
 	/// <summary>Opens the specified path as a file stream with a custom buffer size and access mode.</summary>
 	/// <param name="path">The path identifying the file.</param>
 	/// <param name="accessMode">The file creation behavior and permitted operations.</param>
 	/// <param name="bufferSize">The file stream buffer capacity in bytes.</param>
-	public static FileStream asFileStream(this string path, FileAccessMode accessMode, int bufferSize)
-		=> new FileStream(path, accessMode, bufferSize);
+    public static FileStream asFileStream(this string path, EntryAccessMode accessMode, int bufferSize)
+        => new FileStream(path, accessMode, bufferSize);
 
 	/// <summary>Opens the specified path as a file stream with a custom buffer size, access mode, and sharing settings.</summary>
 	/// <param name="path">The path identifying the file.</param>
 	/// <param name="accessMode">The file creation behavior and permitted operations.</param>
 	/// <param name="share">The sharing permissions for other file handles.</param>
 	/// <param name="bufferSize">The file stream buffer capacity in bytes.</param>
-	public static FileStream asFileStream(this string path, FileAccessMode accessMode, FileShareMode share, int bufferSize)
-		=> new FileStream(path, accessMode, share, bufferSize);
+    public static FileStream asFileStream(this string path, EntryAccessMode accessMode, FileShareMode share, int bufferSize)
+        => new FileStream(path, accessMode, share, bufferSize);
 
 	/// <summary>Creates a read-only snapshot stream for this directory entry.</summary>
 	/// <param name="instance">The directory entry to enumerate.</param>
@@ -1976,7 +1995,7 @@ public static class StandardStreams
 	/// <summary>Creates a snapshot stream for this directory entry using the requested access mode.</summary>
 	/// <param name="instance">The directory entry to enumerate.</param>
 	/// <param name="accessMode">The permitted directory operations.</param>
-	public static DirectoryStream asDirectoryStream(this Entry instance, DirectoryAccessMode accessMode)
+ public static DirectoryStream asDirectoryStream(this Entry instance, EntryAccessMode accessMode)
 		=> new DirectoryStream(instance, accessMode);
 
 	/// <summary>Creates a read-only snapshot stream for this directory entry.</summary>
@@ -1989,7 +2008,7 @@ public static class StandardStreams
 	/// <param name="instance">The directory entry to enumerate.</param>
 	/// <param name="accessMode">The permitted directory operations.</param>
 	/// <param name="bufferSize">The requested buffer size.</param>
-	public static DirectoryStream asDirectoryStream(this Entry instance, DirectoryAccessMode accessMode, int bufferSize)
+ public static DirectoryStream asDirectoryStream(this Entry instance, EntryAccessMode accessMode, int bufferSize)
 		=> new DirectoryStream(instance, accessMode, bufferSize);
 
 	/// <summary>Creates a read-only snapshot stream for the specified directory path.</summary>
@@ -2000,7 +2019,7 @@ public static class StandardStreams
 	/// <summary>Creates a read-only snapshot stream for the specified directory path using the requested access mode.</summary>
 	/// <param name="path">The directory path to enumerate.</param>
 	/// <param name="accessMode">The permitted directory operations.</param>
-	public static DirectoryStream asDirectoryStream(this string path, DirectoryAccessMode accessMode)
+ public static DirectoryStream asDirectoryStream(this string path, EntryAccessMode accessMode)
 		=> new DirectoryStream(path, accessMode);
 
 	/// <summary>Creates a read-only snapshot stream for the specified directory path.</summary>
@@ -2013,7 +2032,7 @@ public static class StandardStreams
 	/// <param name="path">The directory path to enumerate.</param>
 	/// <param name="accessMode">The permitted directory operations.</param>
 	/// <param name="bufferSize">The requested buffer size.</param>
-	public static DirectoryStream asDirectoryStream(this string path, DirectoryAccessMode accessMode, int bufferSize)
+ public static DirectoryStream asDirectoryStream(this string path, EntryAccessMode accessMode, int bufferSize)
 		=> new DirectoryStream(path, accessMode, bufferSize);
 }
 
@@ -2481,4 +2500,24 @@ public static class BufferStreams
 	/// <param name="bufferSize">The capacity in bytes of each additional buffer.</param>
 	public static UnifiedHybridBufferStream asUnifiedHybridBufferStream(this Stream instance, int bufferSize)
 		=> new UnifiedHybridBufferStream(instance, bufferSize);
+}
+
+/// <summary>
+/// Exposes non-consuming formatted snapshots of local streams.
+/// </summary>
+public static class StreamFormatting
+{
+	extension(ByteStream instance)
+	{
+		/// <summary>Gets the locally stored bytes as a new byte array.</summary>
+		public byte[] formattedByteArray
+			=> ((ConvertibleTo<byte[]>)instance).convert<byte[]>();
+	}
+
+	extension(StringStream instance)
+	{
+		/// <summary>Gets the locally stored characters as a formatted string.</summary>
+		public string formattedString
+			=> ((ConvertibleTo<string>)instance).convert<string>();
+	}
 }

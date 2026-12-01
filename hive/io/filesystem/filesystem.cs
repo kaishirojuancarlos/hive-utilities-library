@@ -1,5 +1,4 @@
 ﻿namespace hive.io.filesystem;
-
 /// <summary>
 /// Represents a filesystem path that may refer to a file, directory, or link.
 /// </summary>
@@ -378,12 +377,39 @@ public class Entry
 		=> parent?.absolutePath;
 
 	/// <summary>
-	/// Gets the entries directly contained by this directory, or <see langword="null"/> when this path is not a directory.
+	/// Lists the files and directories directly contained by this directory.
 	/// </summary>
-	public List<Entry>? childEntries
-		=> isADirectory
-			? Directory.EnumerateFileSystemEntries(path).Select(childPath => new Entry(childPath)).ToList()
-			: null;
+	/// <param name="filter">An optional predicate; only matching entries are included.</param>
+	/// <returns>The matching child entries, or <see langword="null"/> when this entry is not a directory.</returns>
+	public List<Entry>? listChildren(Func<Entry, bool>? filter = null)
+		=> listMatchingChildren(_ => true, filter);
+
+	/// <summary>
+	/// Lists the files directly contained by this directory. File links are included when they resolve to files.
+	/// </summary>
+	/// <param name="filter">An optional predicate; only matching file entries are included.</param>
+	/// <returns>The matching file entries, or <see langword="null"/> when this entry is not a directory.</returns>
+	public List<Entry>? listFiles(Func<Entry, bool>? filter = null)
+		=> listMatchingChildren(child => child.isAFile, filter);
+
+	/// <summary>
+	/// Lists the directories directly contained by this directory. Directory links are included when they resolve to directories.
+	/// </summary>
+	/// <param name="filter">An optional predicate; only matching directory entries are included.</param>
+	/// <returns>The matching directory entries, or <see langword="null"/> when this entry is not a directory.</returns>
+	public List<Entry>? listDirectories(Func<Entry, bool>? filter = null)
+		=> listMatchingChildren(child => child.isADirectory, filter);
+
+	private List<Entry>? listMatchingChildren(Func<Entry, bool> typeFilter, Func<Entry, bool>? filter)
+	{
+		if(!isADirectory)
+			return null;
+
+		return Directory.EnumerateFileSystemEntries(path)
+			.Select(childPath => new Entry(childPath))
+			.Where(child => typeFilter(child) && (filter is null || filter(child)))
+			.ToList();
+	}
 
 	private void deleteLink()
 	{
