@@ -1,1 +1,1 @@
-﻿namespace sandbox;
+﻿Console.WriteLine("Hello, World!");
